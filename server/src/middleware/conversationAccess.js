@@ -1,8 +1,12 @@
+const privateTypes = ['dm', 'group'];
+
+export const visibleConversationFilter = (workspaceId, userId) => ({
+  workspaceId,
+  $or: [{ type: 'channel' }, { type: { $in: privateTypes }, memberIds: userId }],
+});
+
 export const createConversationAccess = ({ mongoose, Conversation }) => async (id, userId, workspaceId) => {
   if (!mongoose.isValidObjectId(id)) return null;
   if (!workspaceId || !mongoose.isValidObjectId(workspaceId)) return null;
-  const conversation = await Conversation.findOne({ _id: id, workspaceId });
-  if (!conversation) return null;
-  if (conversation.type !== 'channel' && !conversation.memberIds.some((member) => String(member) === String(userId))) return null;
-  return conversation;
+  return Conversation.findOne({ _id: id, ...visibleConversationFilter(workspaceId, userId) });
 };

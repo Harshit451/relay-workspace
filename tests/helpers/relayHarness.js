@@ -23,6 +23,7 @@ import { createMessageController } from '../../server/src/controllers/messageCon
 import { registerSocketHandlers } from '../../server/src/socket/index.js';
 import { seedStarterChannels } from '../../server/src/utils/seed.js';
 import { uploadFile } from '../../server/src/middleware/uploadMiddleware.js';
+import { handleError } from '../../server/src/middleware/errorHandler.js';
 
 const loopback = '127.0.0.1';
 const listen = async (server) => {
@@ -36,7 +37,7 @@ const listen = async (server) => {
 };
 const close = (server) => new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
 
-async function startMongo() {
+async function startMongo({ transactions }) {
   const parent = await realpath(tmpdir());
   const directory = await mkdtemp(path.join(parent, 'relay-test-'));
   const checked = await realpath(directory);
@@ -48,7 +49,10 @@ async function startMongo() {
   await close(reservation);
 
   const binary = process.env.RELAY_TEST_MONGOD || 'mongod';
-  const child = spawn(binary, ['--bind_ip', loopback, '--port', String(port), '--dbpath', checked], {
+  const replicaSet = 'relay_test_' + randomUUID().replaceAll('-', '');
+  const args = ['--bind_ip', loopback, '--port', String(port), '--dbpath', checked];
+  if (transactions) args.push('--replSet', replicaSet);
+  const child = spawn(binary, args, {
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
   let logs = '';
@@ -58,7 +62,8 @@ async function startMongo() {
   child.stdout.on('data', (chunk) => { logs = (logs + chunk.toString()).slice(-10000); });
   child.stderr.on('data', (chunk) => { logs = (logs + chunk.toString()).slice(-10000); });
 
-  const uri = 'mongodb://' + loopback + ':' + port + '/?directConnection=true';
+  const host = loopback + ':' + port;
+  const uri = 'mongodb://' + host + '/?directConnection=true';
   let client;
   let verified = false;
   const stop = async () => {
@@ -87,8 +92,18 @@ async function startMongo() {
         const status = await client.db('admin').command({ serverStatus: 1 });
         assert.equal(status.pid, child.pid, 'The reserved port belongs to another process');
         verified = true;
-        return { uri, stop };
+        if (!transactions) return { uri, stop };
+        await client.db('admin').command({ replSetInitiate: { _id: replicaSet, members: [{ _id: 0, host }] } });
+        for (let election = 0; election < 200; election++) {
+          const hello = await client.db('admin').command({ hello: 1 });
+          if (hello.isWritablePrimary && hello.setName === replicaSet) {
+            return { uri: uri + '&replicaSet=' + replicaSet, stop };
+          }
+          await delay(100);
+        }
+        throw new assert.AssertionError({ message: 'Synthetic replica set did not elect a primary.' });
       } catch (error) {
+        if (verified) throw error;
         await client?.close();
         if (error instanceof assert.AssertionError) throw error;
         if (attempt === 34) throw new Error('Local mongod did not start: ' + error.message, { cause: error });
@@ -101,9 +116,9 @@ async function startMongo() {
   }
 }
 
-export async function startRelayHarness() {
+export async function startRelayHarness({ transactions = true } = {}) {
   assert.equal(mongoose.connection.readyState, 0);
-  const mongo = await startMongo();
+  const mongo = await startMongo({ transactions });
   const secret = 'isolated-relay-test-' + randomUUID();
   const errors = [];
   const clients = new Set();
@@ -167,8 +182,9 @@ export async function startRelayHarness() {
     };
     deps.createMessage = createMessageController(deps);
     app.use(createApiRouter({ express, ...deps }));
-    app.use((error, _req, res, _next) => {
+    app.use((error, req, res, next) => {
       errors.push(error);
+      if (error.code === 'WORKSPACE_TRANSACTIONS_REQUIRED') return handleError(error, req, res, next);
       res.status(500).json({ message: 'The server could not complete that request.' });
     });
     registerSocketHandlers(deps);

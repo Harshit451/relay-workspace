@@ -1,3 +1,6 @@
+import { findOrCreateDirectConversation, lockWorkspace, membershipTransaction } from '../utils/workspaceMembership.js';
+import { visibleConversationFilter } from '../middleware/conversationAccess.js';
+
 export function registerRoutes(router, dependencies) {
   const { mongoose, Workspace, Conversation, Message, auth, requireWorkspace, safeAsync, text, audience, colors } = dependencies;
   router.get('/api/channels', auth, requireWorkspace, safeAsync(async (_req, res) => {
@@ -20,11 +23,11 @@ export function registerRoutes(router, dependencies) {
     }
   });
   router.get('/api/conversations', auth, requireWorkspace, safeAsync(async (req, res) => {
-    const conversations = await Conversation.find({ workspaceId: req.workspace._id, $or: [{ type: 'channel' }, { memberIds: req.user._id }] }).sort({ lastMessageAt: -1 }).lean();
+    const conversations = await Conversation.find(visibleConversationFilter(req.workspace._id, req.user._id)).sort({ lastMessageAt: -1 }).lean();
     res.json({ conversations });
   }));
   router.get('/api/conversations/unread-counts', auth, requireWorkspace, safeAsync(async (req, res) => {
-    const conversations = await Conversation.find({ workspaceId: req.workspace._id, $or: [{ type: 'channel' }, { memberIds: req.user._id }] }).select('_id');
+    const conversations = await Conversation.find(visibleConversationFilter(req.workspace._id, req.user._id)).select('_id');
     const counts = await Message.aggregate([
       { $match: { channelId: { $in: conversations.map((conversation) => conversation._id) }, authorId: { $ne: req.user._id }, readBy: { $ne: req.user._id }, deletedAt: null } },
       { $group: { _id: '$channelId', count: { $sum: 1 } } },
@@ -40,15 +43,24 @@ export function registerRoutes(router, dependencies) {
       const memberIds = [...new Set([String(req.user._id), ...requestedIds.map((id) => String(id).toLowerCase())])];
       if (type === 'dm' && memberIds.length !== 2) return res.status(400).json({ message: 'A direct message needs exactly one other person.' });
       if (type === 'group' && memberIds.length < 2) return res.status(400).json({ message: 'Add at least one person to the group.' });
-      if (!await Workspace.exists({ _id: req.workspace._id, 'members.userId': { $all: memberIds } })) return res.status(400).json({ message: 'Choose people who belong to your workspace.' });
+      const eligibleWorkspace = { _id: req.workspace._id, 'members.userId': { $all: memberIds } };
       if (type === 'dm') {
-        const existing = await Conversation.findOne({ workspaceId: req.workspace._id, type: 'dm', memberIds: { $all: memberIds, $size: memberIds.length } });
-        if (existing) return res.json({ conversation: existing });
+        const target = memberIds.find((id) => id !== String(req.user._id));
+        const result = await membershipTransaction(mongoose, async (session) => {
+          if (!await lockWorkspace(Workspace, eligibleWorkspace, session)) return null;
+          return findOrCreateDirectConversation(Conversation, req.workspace._id, req.user._id, target, session);
+        });
+        if (!result) return res.status(400).json({ message: 'Choose people who belong to your workspace.' });
+        const { dm, created } = result;
+        if (created) await audience.conversation(dm, 'conversation:new', dm, { actorId: req.user._id, personal: true, subscribe: true });
+        return res.status(created ? 201 : 200).json({ conversation: dm });
       }
+      if (!await Workspace.exists(eligibleWorkspace)) return res.status(400).json({ message: 'Choose people who belong to your workspace.' });
       const conversation = await Conversation.create({ workspaceId: req.workspace._id, type, name, memberIds, adminIds: type === 'group' ? [req.user._id] : [], createdBy: req.user._id });
       await audience.conversation(conversation, 'conversation:new', conversation, { actorId: req.user._id, personal: true, subscribe: true });
       return res.status(201).json({ conversation });
     } catch (error) {
+      if (error.code === 'WORKSPACE_TRANSACTIONS_REQUIRED') return res.status(503).json({ message: error.message, code: error.code });
       return res.status(400).json({ message: error.message || 'We could not create that conversation.' });
     }
   });

@@ -12,7 +12,7 @@ import { configureCloudinary, cloudinary } from './config/cloudinary.js';
 import { createApiRouter } from './routes/apiRoutes.js';
 import { registerSocketHandlers } from './socket/index.js';
 import { createSocketAudience } from './socket/audience.js';
-import { seedStarterChannels } from './utils/seed.js';
+import { initializeStartup } from './utils/startup.js';
 import { createAccountAuthenticator, createAuthMiddleware } from './middleware/authMiddleware.js';
 import { createWorkspaceMiddleware, createWorkspaceResolver } from './middleware/workspaceAuthorization.js';
 import { handleError } from './middleware/errorHandler.js';
@@ -77,7 +77,7 @@ const auth = createAuthMiddleware(authenticateAccount);
 const resolveWorkspace = createWorkspaceResolver(Workspace);
 const requireWorkspace = createWorkspaceMiddleware(resolveWorkspace);
 
-app.use(createApiRouter({ express, mongoose, bcrypt, jwt, secret, User, Workspace, Conversation, Message, Notification, Invite, Upload, asUser, asMessage, text, email, initials, colors, auth, resolveWorkspace, requireWorkspace, safeAsync, canAccess, createMessage, audience, cloudinary, uploadFile, seedStarterChannels }));
+app.use(createApiRouter({ express, mongoose, bcrypt, jwt, secret, User, Workspace, Conversation, Message, Notification, Invite, Upload, asUser, asMessage, text, email, initials, colors, auth, resolveWorkspace, requireWorkspace, safeAsync, canAccess, createMessage, audience, cloudinary, uploadFile }));
 
 app.use(handleError);
 
@@ -85,32 +85,8 @@ registerSocketHandlers({ io, authenticateAccount, resolveWorkspace, User, asUser
 
 const start = async () => {
   await connectDatabase({ uri, dbName });
-  await Conversation.updateMany({ type: { $exists: false } }, { $set: { type: 'channel' } });
-  const unassignedUsers = await User.find({ workspaceId: null }).sort({ createdAt: 1 }).select('_id').lean();
-  if (unassignedUsers.length) {
-    const legacyWorkspaceId = unassignedUsers[0]._id;
-    await User.updateMany(
-      { workspaceId: null },
-      { $set: { workspaceId: legacyWorkspaceId, workspaceName: 'Relay legacy workspace' } },
-    );
-    await Conversation.updateMany({ workspaceId: null }, { $set: { workspaceId: legacyWorkspaceId } });
-  }
-  await User.updateMany(
-    { $or: [{ workspaceName: null }, { workspaceName: '' }] },
-    { $set: { workspaceName: 'Relay legacy workspace' } },
-  );
-  await User.updateMany({ presence: 'online' }, { $set: { presence: 'offline', lastSeenAt: new Date() } });
-  const workspaceIds = await User.distinct('workspaceId', { workspaceId: { $ne: null } });
-  await Promise.all(workspaceIds.map(async (workspaceId) => {
-    const members = await User.find({ workspaceId }).select('_id').lean();
-    const owner = await User.findById(workspaceId).select('workspaceName workspaceInviteCode').lean();
-    await Workspace.updateOne({ _id: workspaceId }, {
-      $setOnInsert: { name: owner?.workspaceName || 'My workspace', createdBy: workspaceId, inviteCode: owner?.workspaceInviteCode || undefined, members: members.map((member) => ({ userId: member._id, role: String(member._id) === String(workspaceId) ? 'owner' : 'member' })) },
-    }, { upsert: true, setDefaultsOnInsert: true });
-    await Workspace.updateOne({ _id: workspaceId }, { $addToSet: { members: { $each: members.map((member) => ({ userId: member._id, role: String(member._id) === String(workspaceId) ? 'owner' : 'member' })) } } });
-    await User.updateMany({ workspaceId }, { $addToSet: { workspaceIds: workspaceId } });
-    await seedStarterChannels(Conversation, workspaceId);
-  }));
+  await Promise.all([User.init(), Workspace.init(), Conversation.init(), Invite.init()]);
+  await initializeStartup({ User });
   server.listen(port, '0.0.0.0', () => console.log('API and Socket.IO listening on port ' + port));
 };
 start().catch((error) => {

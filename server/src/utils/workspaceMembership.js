@@ -1,0 +1,91 @@
+import { createHash } from 'node:crypto';
+import { generateWorkspaceCode } from '../models/Workspace.js';
+import { seedStarterChannels, starterChannelNames } from './seed.js';
+
+export const rosterMember = (userId, role) => ({
+  members: { $elemMatch: role ? { userId, role } : { userId } },
+});
+
+// The driver's retry loop retries the entire unit for transient write conflicts.
+export async function membershipTransaction(mongoose, operation) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await mongoose.connection.transaction(operation, {
+        readPreference: 'primary',
+        readConcern: { level: 'snapshot' },
+        writeConcern: { w: 'majority' },
+      });
+    } catch (error) {
+      // A concurrent allocation may win the unique index after our snapshot.
+      if (error.code === 11000 && error.keyPattern?.inviteCode) continue;
+      if (error.code === 20 || error.originalError?.code === 20) {
+        throw Object.assign(new Error('Workspace changes are temporarily unavailable.'), { code: 'WORKSPACE_TRANSACTIONS_REQUIRED' });
+      }
+      throw error;
+    }
+  }
+  throw new Error('Could not allocate an invitation code.');
+}
+
+export const lockWorkspace = (Workspace, filter, session) =>
+  Workspace.findOneAndUpdate(filter, { $inc: { membershipVersion: 1 } }, { session, timestamps: false });
+
+export const codeCollation = { locale: 'en', strength: 2 };
+export const retiredCodeHash = (code) => createHash('sha256').update(code.toUpperCase()).digest('hex');
+
+export async function unusedInviteCode(Workspace, session) {
+  for (let attempts = 0; attempts < 4; attempts++) {
+    const code = generateWorkspaceCode();
+    if (!await Workspace.exists({ $or: [{ inviteCode: code }, { retiredInviteCodeHashes: retiredCodeHash(code) }] })
+      .collation(codeCollation).session(session)) return code;
+  }
+  throw new Error('Could not allocate an invitation code.');
+}
+
+// Call only after acquiring the workspace write lock with the operation's authorization predicate.
+export async function grantWorkspaceMembership({ Workspace, User, Conversation }, workspace, userId, session) {
+  const existing = workspace.members.some((member) => String(member.userId) === String(userId));
+  if (!existing) {
+    await Workspace.updateOne({ _id: workspace._id }, { $push: { members: { userId, role: 'member' } } }, { session });
+  }
+  const mirror = await User.updateOne({ _id: userId }, { $addToSet: { workspaceIds: workspace._id } }, { session, timestamps: false });
+  if (!mirror.matchedCount) throw new Error('Workspace recipient no longer exists.');
+  await seedStarterChannels(Conversation, workspace._id, session);
+  const starters = await Conversation.updateMany(
+    { workspaceId: workspace._id, type: 'channel', name: { $in: starterChannelNames }, memberIds: { $ne: userId } },
+    { $addToSet: { memberIds: userId } }, { session },
+  );
+  return !existing || Boolean(mirror.modifiedCount || starters.modifiedCount);
+}
+
+export async function findOrCreateDirectConversation(Conversation, workspaceId, actorId, peerId, session) {
+  const memberIds = [actorId, peerId];
+  const existing = await Conversation.findOne({
+    workspaceId, type: 'dm', memberIds: { $all: memberIds, $size: memberIds.length },
+  }).session(session);
+  if (existing) return { dm: existing, created: false };
+  const [dm] = await Conversation.create([{ workspaceId, type: 'dm', memberIds, createdBy: actorId }], { session });
+  return { dm, created: true };
+}
+
+export async function pendingInvitation({ Invite, Workspace }, email, session) {
+  const pending = await Invite.find({ email, acceptedAt: null, revokedAt: null, workspaceId: { $ne: null } })
+    .sort({ createdAt: -1, _id: -1 }).session(session);
+  for (const invitation of pending) {
+    const workspace = await lockWorkspace(Workspace, {
+      _id: invitation.workspaceId, ...rosterMember(invitation.invitedBy),
+    }, session);
+    if (workspace) return { invitation, workspace };
+  }
+  return null;
+}
+
+export async function markInvitationAccepted(Invite, invitation, session) {
+  const result = await Invite.updateOne({ _id: invitation._id, acceptedAt: null, revokedAt: null }, {
+    $set: { acceptedAt: new Date() },
+  }, { session });
+  if (!result.modifiedCount) throw new Error('The pending invitation changed.');
+  await Invite.updateMany({
+    email: invitation.email, workspaceId: invitation.workspaceId, acceptedAt: null, revokedAt: null,
+  }, { $set: { acceptedAt: new Date() } }, { session });
+}

@@ -1064,7 +1064,7 @@ function App() {
           </button>
         </Modal>
       )}
-      {panel === "invite" && <InviteModal onClose={() => setPanel(null)} onInvited={(data) => { if (!workspaceSession.isCurrent(renderedView)) return; if (data.members) setPeople(data.members.map((member) => member.userId).filter(Boolean).map((person) => ({ ...person, id: getId(person) }))); void loadWorkspace(activeChannelId); }} />}
+      {panel === "invite" && <InviteModal key={activeWorkspaceId} workspaceId={activeWorkspaceId} onClose={() => setPanel(null)} onInvited={(data) => { if (!workspaceSession.isCurrent(renderedView)) return; if (data.members) setPeople(data.members.map((member) => member.userId).filter(Boolean).map((person) => ({ ...person, id: getId(person) }))); void loadWorkspace(activeChannelId); }} />}
       {panel === "workspaces" && <WorkspaceModal
         workspaces={workspaces}
         activeWorkspaceId={activeWorkspaceId}

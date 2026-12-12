@@ -1,5 +1,7 @@
+import { WorkspaceAccessError } from '../middleware/workspaceAuthorization.js';
+
 export function registerRoutes(router, dependencies) {
-  const { mongoose, bcrypt, jwt, secret, User, Workspace, Conversation, Invite, Notification, asUser, text, email, initials, colors, auth, safeAsync, io, workspaceRoom, seedStarterChannels } = dependencies;
+  const { mongoose, bcrypt, jwt, secret, User, Workspace, Conversation, Invite, Notification, asUser, text, email, initials, colors, auth, resolveWorkspace, safeAsync, audience, seedStarterChannels } = dependencies;
   router.get('/api/health', (_req, res) => res.json({ ok: true, database: mongoose.connection.readyState === 1 }));
   router.post('/api/auth/signup', async (req, res) => {
     try {
@@ -54,11 +56,17 @@ export function registerRoutes(router, dependencies) {
   });
   router.get('/api/me', auth, (req, res) => res.json({ user: asUser(req.user) }));
   router.patch('/api/me', auth, safeAsync(async (req, res) => {
+    let workspace;
+    try {
+      workspace = await resolveWorkspace(req.user, req.headers['x-workspace-id']);
+    } catch (error) {
+      if (!(error instanceof WorkspaceAccessError)) throw error;
+    }
     if (req.body.name !== undefined) req.user.name = text(req.body.name, 'Name', 80);
     if (req.body.status !== undefined) req.user.status = String(req.body.status).trim().slice(0, 120);
     if (req.body.avatarUrl !== undefined) req.user.avatarUrl = String(req.body.avatarUrl).trim().slice(0, 1000);
     await req.user.save();
-    io.to(workspaceRoom(req.user.workspaceId)).emit('presence:update', asUser(req.user));
+    if (workspace) await audience.workspace(workspace._id, 'presence:update', asUser(req.user), { subjectId: req.user._id });
     return res.json({ user: asUser(req.user) });
   }));
 }

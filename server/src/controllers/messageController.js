@@ -1,4 +1,4 @@
-export const createMessageController = ({ mongoose, Message, Upload, User, Notification, io, userRoom }) => async (conversation, user, body, replyToId = null, attachmentIds = [], clientMessageId = '') => {
+export const createMessageController = ({ mongoose, Message, Upload, User, Notification, audience }) => async (conversation, user, body, replyToId = null, attachmentIds = [], clientMessageId = '') => {
   const clientId = String(clientMessageId || '').slice(0, 100);
   if (clientId) {
     const previous = await Message.findOne({ channelId: conversation._id, authorId: user._id, clientMessageId: clientId });
@@ -37,19 +37,30 @@ export const createMessageController = ({ mongoose, Message, Upload, User, Notif
   if (uploads.length) await Upload.updateMany({ _id: { $in: attachmentIds } }, { $set: { attachedAt: message.createdAt } });
   conversation.lastMessageAt = message.createdAt;
   await conversation.save();
-  const recipients = new Map();
-  if (conversation.type !== 'channel') {
-    const awayMembers = await User.find({ _id: { $in: conversation.memberIds, $ne: user._id }, $or: [{ workspaceIds: conversation.workspaceId }, { workspaceId: conversation.workspaceId }], presence: { $ne: 'online' } }).select('_id');
-    for (const member of awayMembers) recipients.set(String(member._id), { userId: member._id, title: 'New message from ' + user.name });
-  }
-  const mentionedEmails = [...String(body).matchAll(/@([\w.+-]+@[\w.-]+\.\w+)/g)].map((match) => match[1].toLowerCase());
-  if (mentionedEmails.length) {
-    const mentioned = await User.find({ email: { $in: mentionedEmails }, _id: { $ne: user._id }, $or: [{ workspaceIds: conversation.workspaceId }, { workspaceId: conversation.workspaceId }] }).select('_id');
-    for (const member of mentioned) recipients.set(String(member._id), { userId: member._id, title: 'You were mentioned by ' + user.name });
-  }
-  if (recipients.size) {
-    const createdNotifications = await Notification.insertMany([...recipients.values()].map((item) => ({ ...item, body: String(body).slice(0, 500) })));
-    for (const notification of createdNotifications) io.to(userRoom(notification.userId)).emit('notification:new', notification);
+  const messageText = String(body || '');
+  const mentionedEmails = new Set([...messageText.matchAll(/@([\w.+-]+@[\w.-]+\.\w+)/g)].map((match) => match[1].toLowerCase()));
+  const recipientFilters = [];
+  if (conversation.type !== 'channel') recipientFilters.push({ presence: { $ne: 'online' } });
+  if (mentionedEmails.size) recipientFilters.push({ email: { $in: [...mentionedEmails] } });
+  if (recipientFilters.length) {
+    try {
+      const { recipients } = await audience.conversationMembers(conversation);
+      if (recipients.delete(String(user._id)) && recipients.size) {
+        const people = await User.find({ _id: { $in: [...recipients] }, $or: recipientFilters }).select('_id email').lean();
+        if (people.length) {
+          const notifications = await Notification.insertMany(people.map((person) => ({
+            userId: person._id,
+            title: mentionedEmails.has(person.email)
+              ? 'You were mentioned by ' + user.name
+              : 'New message from ' + user.name,
+            body: messageText.slice(0, 500),
+          })));
+          await audience.notifications(conversation, notifications, user._id);
+        }
+      }
+    } catch (error) {
+      console.error('Message notification skipped', error.name);
+    }
   }
   return message;
 };

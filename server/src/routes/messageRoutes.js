@@ -1,8 +1,8 @@
 export function registerRoutes(router, dependencies) {
-  const { mongoose, Message, auth, canAccess, room, io } = dependencies;
-  router.get('/api/channels/:channelId/messages', auth, async (req, res) => {
+  const { mongoose, Message, auth, requireWorkspace, canAccess, audience } = dependencies;
+  router.get('/api/channels/:channelId/messages', auth, requireWorkspace, async (req, res) => {
     try {
-      const conversation = await canAccess(req.params.channelId, req.user._id, req.user.workspaceId);
+      const conversation = await canAccess(req.params.channelId, req.user._id, req.workspace._id);
       if (!conversation) return res.status(404).json({ message: 'That conversation is not available.' });
       const limit = Math.max(1, Math.min(Number(req.query.limit) || 30, 100));
       const query = { channelId: conversation._id, deletedAt: null };
@@ -19,10 +19,10 @@ export function registerRoutes(router, dependencies) {
         { _id: { $in: messageIds }, channelId: conversation._id, authorId: { $ne: req.user._id }, readBy: { $ne: req.user._id }, deletedAt: null },
         { $addToSet: { readBy: req.user._id } },
       ) : { modifiedCount: 0 };
-      if (readResult.modifiedCount) io.to(room(conversation._id)).emit('receipt:read', {
+      if (readResult.modifiedCount) await audience.conversation(conversation, 'receipt:read', {
         conversationId: String(conversation._id), userId: String(req.user._id),
         messageIds: messageIds.map(String), readCount: readResult.modifiedCount, readAt: new Date(),
-      });
+      }, { actorId: req.user._id });
       const unreadCount = await Message.countDocuments({ channelId: conversation._id, authorId: { $ne: req.user._id }, readBy: { $ne: req.user._id }, deletedAt: null });
       return res.json({ messages: page.reverse(), nextCursor: more && page.length ? String(page[page.length - 1]._id) : null, unreadCount });
     } catch {

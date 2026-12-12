@@ -1,12 +1,12 @@
-const API_BASE_URL = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
+const API_BASE_URL = (import.meta.env?.VITE_API_URL || "").replace(/\/$/, "");
 
 export const request = async (path, options = {}) => {
-  const { timeoutMs = 15000, ...fetchOptions } = options;
+  const { timeoutMs = 15000, workspaceId, ...fetchOptions } = options;
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
   const token = localStorage.getItem("relay_token");
   const userId = localStorage.getItem("relay_user_id");
-  const activeWorkspaceId = userId && localStorage.getItem(`relay_active_workspace_${userId}`);
+  const activeWorkspaceId = workspaceId !== undefined ? workspaceId : userId && localStorage.getItem(`relay_active_workspace_${userId}`);
   try {
     const response = await fetch(`${API_BASE_URL}${path}`, {
       ...fetchOptions,
@@ -22,6 +22,7 @@ export const request = async (path, options = {}) => {
     if (!response.ok) {
       const error = new Error(data.message || data.error || `Request failed with status ${response.status}.`);
       error.status = response.status;
+      error.code = data.code;
       throw error;
     }
     return data;

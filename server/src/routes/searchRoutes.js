@@ -1,10 +1,10 @@
 export function registerRoutes(router, dependencies) {
-  const { Conversation, Message, auth } = dependencies;
-  router.get('/api/search/messages', auth, async (req, res) => {
+  const { Conversation, Message, auth, requireWorkspace } = dependencies;
+  router.get('/api/search/messages', auth, requireWorkspace, async (req, res) => {
     try {
       const queryText = String(req.query.q || '').trim().slice(0, 100);
       if (!queryText) return res.json({ messages: [] });
-      const conversations = await Conversation.find({ workspaceId: req.user.workspaceId, $or: [{ type: 'channel' }, { memberIds: req.user._id }] }).select('_id name');
+      const conversations = await Conversation.find({ workspaceId: req.workspace._id, $or: [{ type: 'channel' }, { memberIds: req.user._id }] }).select('_id name');
       const allowedIds = conversations.map((conversation) => conversation._id);
       const escaped = queryText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const messages = await Message.find({

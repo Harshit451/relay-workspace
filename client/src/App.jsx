@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createSocket } from "./services/socket.js";
 import { request } from "./services/api.js";
+import { createWorkspaceSession, isWorkspaceSelectionError, selectAvailableWorkspace, sendWorkspaceMessage } from "./services/workspaceSession.js";
 import { getId } from "./lib/format.js";
 import AuthScreen from "./components/AuthScreen.jsx";
 import Modal from "./components/Modal.jsx";
@@ -56,6 +57,10 @@ function App() {
   const [user, setUser] = useState(null);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState("");
   const [workspaces, setWorkspaces] = useState([]);
+  const [workspaceSession] = useState(createWorkspaceSession);
+  const workspaceListRequest = useRef(0);
+  const workspaceLoadRequest = useRef(0);
+  const socketView = useRef(null);
   const [profileStatus, setProfileStatus] = useState("Available");
   const [authLoading, setAuthLoading] = useState(true);
   const [sessionError, setSessionError] = useState("");
@@ -91,7 +96,9 @@ function App() {
   const uploadInput = useRef(null);
   const messageAreaRef = useRef(null);
   const activeConversationIdRef = useRef("");
+  const knownConversationIds = useRef(new Set());
 
+  const activeWorkspaceName = workspaces.find((workspace) => getId(workspace) === activeWorkspaceId)?.name || "Workspaces";
   const activeChannel =
     channels.find((channel) => getId(channel) === activeChannelId) || null;
   const conversationLabel = (conversation) => {
@@ -126,58 +133,122 @@ function App() {
   useEffect(() => {
     if (activeChannelId || !channels.length) return;
     const fallback = channels.find((conversation) => conversation.type === "channel") || channels[0];
-    setActiveChannelId(getId(fallback));
+    activeConversationIdRef.current = getId(fallback);
+    setActiveChannelId(activeConversationIdRef.current);
   }, [channels, activeChannelId]);
 
+  const setAccount = (account) => {
+    workspaceSession.start(account?.id);
+    setUser(account);
+  };
+
+  const selectWorkspace = (workspace) => {
+    const workspaceId = getId(workspace);
+    const accountId = workspaceSession.current.account?.id;
+    if (!accountId) return;
+    const key = `relay_active_workspace_${accountId}`;
+    if (workspaceId) localStorage.setItem(key, workspaceId);
+    else localStorage.removeItem(key);
+
+    if (!workspaceSession.select(workspaceId)) return;
+    setActiveWorkspaceId(workspaceId);
+    knownConversationIds.current.clear();
+    activeConversationIdRef.current = "";
+    setActiveChannelId("");
+    setChannels([]);
+    setPeople([]);
+    setMessages([]);
+    setUnreadCounts({});
+    setSearch("");
+    setSearchResults(null);
+    setSearchBusy(false);
+    setTypingUsers([]);
+    setReplyTarget(null);
+    setNextCursor(null);
+    setLoadingOlder(false);
+    setMessageLoadError("");
+    setStartupError("");
+  };
+
+  const refreshWorkspaceList = async (account, view = workspaceSession.current) => {
+    const sequence = ++workspaceListRequest.current;
+    const stillCurrent = () => workspaceSession.isCurrent(view) && sequence === workspaceListRequest.current;
+    try {
+      const data = await request("/api/workspaces", { workspaceId: null, timeoutMs: 70000 });
+      if (!stillCurrent()) return;
+      const available = data.workspaces || [];
+      setWorkspaces(available);
+      const saved = view.workspaceId || localStorage.getItem(`relay_active_workspace_${account.id}`);
+      const selected = selectAvailableWorkspace(available, saved, account.workspaceId);
+      selectWorkspace(selected);
+      if (!selected) setStartupError("Join a workspace from the Workspaces menu, or retry to check for invitations.");
+      return selected;
+    } catch (error) {
+      if (stillCurrent()) setStartupError(error.message || "Could not load your workspaces.");
+    }
+  };
+
   const loadWorkspace = async (channelId = activeChannelId) => {
+    const view = workspaceSession.current;
+    if (!view.workspaceId) return;
+    const sequence = ++workspaceLoadRequest.current;
+    const stillCurrent = () => workspaceSession.isCurrent(view) && sequence === workspaceLoadRequest.current;
+    const options = { workspaceId: view.workspaceId, timeoutMs: 70000 };
+    setBusy(true);
     setStartupError("");
     setStartupMessage("Loading your workspace…");
     try {
-      const timeout = { timeoutMs: 70000 };
-      const channelData = await request("/api/conversations", timeout);
+      const channelData = await request("/api/conversations", options);
+      if (!stillCurrent()) return;
       const nextChannels = channelData.conversations || [];
+      const currentChannelId = activeConversationIdRef.current;
       const nextSelection = nextChannels.find((item) => getId(item) === channelId)
-        || nextChannels.find((item) => getId(item) === activeChannelId)
+        || nextChannels.find((item) => getId(item) === currentChannelId)
         || nextChannels.find((item) => item.type === "channel" && item.name === "general")
         || nextChannels.find((item) => item.type === "channel")
         || nextChannels[0];
       const nextChannelId = getId(nextSelection);
+      knownConversationIds.current = new Set(nextChannels.map(getId));
       setChannels(nextChannels);
-      if (nextChannelId !== activeChannelId) {
+      if (nextChannelId !== currentChannelId) {
+        activeConversationIdRef.current = nextChannelId;
         setActiveChannelId(nextChannelId);
         setMessages([]);
         setReplyTarget(null);
         setNextCursor(null);
       }
-      const [peopleData, notificationData, unreadData] = await Promise.all([
-        request("/api/people", timeout),
-        request("/api/notifications", timeout),
-        request("/api/conversations/unread-counts", timeout),
+      const [peopleData, unreadData] = await Promise.all([
+        request("/api/people", options),
+        request("/api/conversations/unread-counts", options),
       ]);
+      if (!stillCurrent()) return;
       setPeople(peopleData.people || []);
-      setNotifications(notificationData.notifications || []);
       setUnreadCounts(unreadData.counts || {});
     } catch (error) {
+      if (!stillCurrent()) return;
       setStartupError(error.message || "Could not load your workspace.");
-      throw error;
+      if (isWorkspaceSelectionError(error)) void refreshWorkspaceList(user, view);
     } finally {
-      setStartupMessage("");
+      if (stillCurrent()) {
+        setBusy(false);
+        setStartupMessage("");
+      }
     }
   };
 
   const retryWorkspace = async () => {
+    const view = workspaceSession.current;
     setBusy(true);
     setStartupMessage("Retrying workspace connection…");
-    const wakeTimer = window.setTimeout(() => {
-      setStartupMessage("Waking up server (free hosting can take up to 50–60 seconds)…");
-    }, 1800);
-    try {
+    const selected = await refreshWorkspaceList(user, view);
+    if (!workspaceSession.isCurrent(view)) return;
+    if (selected) {
+      const currentSocket = socketView.current?.client;
+      if (currentSocket && !currentSocket.active) currentSocket.connect();
       await loadWorkspace();
-    } catch {
-      // The loading card keeps the error and retry action visible.
-    } finally {
-      window.clearTimeout(wakeTimer);
+    } else {
       setBusy(false);
+      setStartupMessage("");
     }
   };
 
@@ -197,14 +268,16 @@ function App() {
     }, 1800);
     const restoreSession = async () => {
       try {
-        const data = await request("/api/me", { timeoutMs: 70000 });
+        const data = await request("/api/me", { workspaceId: null, timeoutMs: 70000 });
         if (active) {
           localStorage.setItem("relay_user_id", data.user.id);
-          setUser(data.user);
+          setAccount(data.user);
         }
       } catch (error) {
-        if (error.status === 401) localStorage.removeItem("relay_token");
-        else if (active) setSessionError(error.message || "Could not reconnect to the server.");
+        if (active && error.status === 401) {
+          localStorage.removeItem("relay_token");
+          localStorage.removeItem("relay_user_id");
+        } else if (active) setSessionError(error.message || "Could not reconnect to the server.");
       } finally {
         window.clearTimeout(wakeTimer);
         if (active) {
@@ -225,24 +298,39 @@ function App() {
   }, [user?.id]);
 
   useEffect(() => {
-    if (!user) return undefined;
-    const client = createSocket(localStorage.getItem("relay_token"), activeWorkspaceId || user.workspaceId);
+    if (!user || !activeWorkspaceId) return undefined;
+    const view = workspaceSession.current;
+    const client = createSocket(localStorage.getItem("relay_token"), view.workspaceId);
+    socketView.current = { client, view };
+    setSocketStatus("connecting");
     setSocket(client);
+    const current = (handler) => (...args) => {
+      if (workspaceSession.isCurrent(view) && socketView.current?.client === client) handler(...args);
+    };
     const onConnect = () => setSocketStatus("connected");
     const onDisconnect = () => setSocketStatus("reconnecting");
-    const onConnectError = () => setSocketStatus("reconnecting");
+    const onConnectError = (error) => {
+      setSocketStatus("reconnecting");
+      if (isWorkspaceSelectionError(error)) {
+        setStartupError(error.message);
+        void refreshWorkspaceList(user, view);
+      }
+    };
     const onPresence = (updated) => {
       setPeople((current) => current.map((person) =>
         getId(person) === getId(updated) ? { ...person, ...updated } : person,
       ));
     };
     const onConversationAvailable = (conversation) => {
+      if (String(conversation.workspaceId) !== view.workspaceId) return;
+      knownConversationIds.current.add(getId(conversation));
       setChannels((current) => current.some((item) => getId(item) === getId(conversation))
         ? current.map((item) => getId(item) === getId(conversation) ? conversation : item)
         : [conversation, ...current]);
     };
     const onConversationNew = (conversation) => {
-      if (String(conversation.workspaceId) !== String(activeWorkspaceId || user.workspaceId)) return;
+      if (String(conversation.workspaceId) !== view.workspaceId) return;
+      knownConversationIds.current.add(getId(conversation));
       setChannels((current) => current.some((item) => getId(item) === getId(conversation)) ? current : [conversation, ...current]);
     };
     const onWorkspaceUpdated = ({ workspace }) => {
@@ -250,18 +338,21 @@ function App() {
       setWorkspaces((current) => current.some((item) => String(item._id) === String(workspace._id))
         ? current.map((item) => String(item._id) === String(workspace._id) ? workspace : item)
         : [...current, workspace].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)));
-      if (String(workspace._id) === String(activeWorkspaceId || user.workspaceId)) {
+      if (String(workspace._id) === view.workspaceId) {
         setPeople((workspace.members || []).map((member) => member.userId).filter(Boolean).map((person) => ({ ...person, id: getId(person) })));
       } else {
         setNotice(`You were added to ${workspace.name}. Switch to it from the workspace menu.`);
       }
     };
     const onConversationUpdated = (conversation) => {
+      if (String(conversation.workspaceId) !== view.workspaceId) return;
       setChannels((current) => current.map((item) => getId(item) === getId(conversation) ? conversation : item));
     };
     const onConversationRemoved = ({ conversationId }) => {
+      if (!knownConversationIds.current.delete(conversationId)) return;
       setChannels((current) => current.filter((item) => getId(item) !== conversationId));
       if (activeConversationIdRef.current === conversationId) {
+        activeConversationIdRef.current = "";
         setActiveChannelId("");
         setMessages([]);
       }
@@ -271,94 +362,103 @@ function App() {
         ? current
         : [notification, ...current].slice(0, 20));
     };
-    client.on("connect", onConnect);
-    client.on("disconnect", onDisconnect);
-    client.on("connect_error", onConnectError);
-    client.on("presence:update", onPresence);
-    client.on("conversation:available", onConversationAvailable);
-    client.on("conversation:new", onConversationNew);
-    client.on("workspace:updated", onWorkspaceUpdated);
-    client.on("conversation:updated", onConversationUpdated);
-    client.on("conversation:removed", onConversationRemoved);
-    client.on("notification:new", onNotification);
+    const listeners = {
+      connect: onConnect,
+      disconnect: onDisconnect,
+      connect_error: onConnectError,
+      "presence:update": onPresence,
+      "conversation:available": onConversationAvailable,
+      "conversation:new": onConversationNew,
+      "workspace:updated": onWorkspaceUpdated,
+      "conversation:updated": onConversationUpdated,
+      "conversation:removed": onConversationRemoved,
+      "notification:new": onNotification,
+    };
+    const guarded = Object.entries(listeners).map(([event, handler]) => [event, current(handler)]);
+    for (const [event, handler] of guarded) client.on(event, handler);
     return () => {
+      for (const [event, handler] of guarded) client.off(event, handler);
       client.disconnect();
-      client.off("conversation:available", onConversationAvailable);
-      client.off("conversation:new", onConversationNew);
-      client.off("workspace:updated", onWorkspaceUpdated);
-      client.off("conversation:updated", onConversationUpdated);
-      client.off("conversation:removed", onConversationRemoved);
-      client.off("notification:new", onNotification);
-      setSocket(null);
+      if (socketView.current?.client === client) socketView.current = null;
+      setSocket((existing) => existing === client ? null : existing);
     };
   }, [user?.id, activeWorkspaceId]);
 
   useEffect(() => {
     const term = search.trim();
+    const view = workspaceSession.current;
     setSearchResults(null);
-    if (!user || term.length < 2) {
+    if (!user || !view.workspaceId || term.length < 2) {
       setSearchBusy(false);
       return undefined;
     }
+    let alive = true;
+    const current = () => alive && workspaceSession.isCurrent(view);
     setSearchBusy(true);
     const timer = window.setTimeout(() => {
-      request(`/api/search/messages?q=${encodeURIComponent(term)}`)
-        .then((data) => setSearchResults(data.messages || []))
-        .catch((error) => setNotice(error.message))
-        .finally(() => setSearchBusy(false));
+      request(`/api/search/messages?q=${encodeURIComponent(term)}`, { workspaceId: view.workspaceId })
+        .then((data) => { if (current()) setSearchResults(data.messages || []); })
+        .catch((error) => { if (current()) setNotice(error.message); })
+        .finally(() => { if (current()) setSearchBusy(false); });
     }, 250);
-    return () => window.clearTimeout(timer);
-  }, [user?.id, search]);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [user?.id, activeWorkspaceId, search]);
 
   useEffect(() => {
-    if (!user) return undefined;
+    if (!user) return;
+    const view = workspaceSession.current;
     setBusy(true);
     setStartupError("");
     const wakeTimer = window.setTimeout(() => {
-      setStartupMessage("Waking up server (free hosting can take up to 50–60 seconds)…");
+      if (workspaceSession.isCurrent(view)) setStartupMessage("Waking up server (free hosting can take up to 50–60 seconds)…");
     }, 1800);
-    (async () => {
-      try {
-        const data = await request("/api/workspaces", { timeoutMs: 70000 });
-        const available = data.workspaces || [];
-        setWorkspaces(available);
-        const saved = localStorage.getItem(`relay_active_workspace_${user.id}`);
-        const selected = available.find((workspace) => String(workspace._id) === saved)
-          || available.find((workspace) => String(workspace._id) === String(user.workspaceId))
-          || available[0];
-        if (selected) {
-          localStorage.setItem(`relay_active_workspace_${user.id}`, String(selected._id));
-          setActiveWorkspaceId(String(selected._id));
-          setUser((current) => current ? { ...current, workspaceId: String(selected._id), workspaceName: selected.name } : current);
-        }
-        await loadWorkspace();
-      } catch {
-        // loadWorkspace records its own retry banner and error state.
-      } finally {
-        window.clearTimeout(wakeTimer);
+    void refreshWorkspaceList(user, view).finally(() => {
+      window.clearTimeout(wakeTimer);
+      if (workspaceSession.isCurrent(view)) {
         setBusy(false);
+        setStartupMessage("");
       }
-    })();
+    });
+    request("/api/notifications", { workspaceId: null, timeoutMs: 70000 })
+      .then((data) => {
+        if (workspaceSession.isSameAccount(view)) setNotifications((current) => [
+          ...current.filter((entry) => !(data.notifications || []).some((item) => getId(item) === getId(entry))),
+          ...(data.notifications || []),
+        ].slice(0, 20));
+      })
+      .catch((error) => { if (workspaceSession.isSameAccount(view)) setNotice(error.message); });
+    return () => window.clearTimeout(wakeTimer);
   }, [user?.id]);
 
   useEffect(() => {
-    if (!user || !activeChannelId) return undefined;
+    if (user && activeWorkspaceId) void loadWorkspace("");
+  }, [user?.id, activeWorkspaceId]);
+
+  useEffect(() => {
+    if (!user || !activeWorkspaceId || !activeChannelId) return undefined;
+    const view = workspaceSession.current;
     let alive = true;
+    const current = () => alive && workspaceSession.isCurrent(view) && activeConversationIdRef.current === activeChannelId;
     setShowJumpLatest(false);
     setMessageLoadError("");
     setBusy(true);
-    request(`/api/channels/${activeChannelId}/messages?limit=30`, { timeoutMs: 70000 })
+    request(`/api/channels/${activeChannelId}/messages?limit=30`, { timeoutMs: 70000, workspaceId: view.workspaceId })
       .then((data) => {
-        if (alive) {
+        if (current()) {
           setMessages(data.messages || []);
           setUnreadCounts((current) => ({ ...current, [activeChannelId]: data.unreadCount || 0 }));
         }
       })
-      .catch((error) => { if (alive) setMessageLoadError(error.message); })
-      .finally(() => { if (alive) setBusy(false); });
+      .catch((error) => { if (current()) setMessageLoadError(error.message); })
+      .finally(() => { if (current()) setBusy(false); });
     setTypingUsers([]);
-    if (!socket) return () => { alive = false; };
+    if (!socket || socketView.current?.view !== view) return () => { alive = false; };
+    const acceptsEvent = () => current() && socketView.current?.client === socket;
     const handleNewMessage = (message) => {
+      if (!acceptsEvent()) return;
       if (String(message.channelId) !== activeChannelId) return;
       if (message.authorId !== getId(user) && socket.connected) {
         socket.emit("message:read", { conversationId: activeChannelId, messageIds: [getId(message)] });
@@ -371,16 +471,19 @@ function App() {
       });
     };
     const handleUpdatedMessage = (message) => {
+      if (!acceptsEvent()) return;
       if (String(message.channelId) !== activeChannelId) return;
       setMessages((current) => current.map((item) => getId(item) === getId(message) ? message : item));
     };
     const handleTyping = (event) => {
+      if (!acceptsEvent()) return;
       if (event.conversationId !== activeChannelId || getId(event.user) === getId(user)) return;
       setTypingUsers((current) => event.active
         ? [...new Map([...current, event.user].map((person) => [getId(person), person])).values()]
         : current.filter((person) => getId(person) !== getId(event.user)));
     };
     const handleReceipt = (event) => {
+      if (!acceptsEvent()) return;
       if (event.conversationId !== activeChannelId) return;
       const readIds = new Set((event.messageIds || []).map(String));
       setMessages((current) => current.map((message) => readIds.has(getId(message)) ? {
@@ -399,19 +502,21 @@ function App() {
       socket.off("user:typing", handleTyping);
       socket.off("receipt:read", handleReceipt);
     };
-  }, [user?.id, activeChannelId, socket, socketStatus]);
+  }, [user?.id, activeWorkspaceId, activeChannelId, socket, socketStatus]);
 
   useEffect(() => {
-    if (!socket || !socket.connected || !user) return undefined;
+    const view = workspaceSession.current;
+    if (!socket?.connected || !user || socketView.current?.view !== view) return undefined;
+    const acceptsEvent = () => workspaceSession.isCurrent(view) && socketView.current?.client === socket;
     const conversationIds = channels.map(getId).filter(Boolean);
     conversationIds.forEach((conversationId) => socket.emit("conversation:join", { conversationId }));
     const onMessage = (message) => {
       const conversationId = String(message.channelId);
-      if (conversationId === activeChannelId || message.authorId === getId(user)) return;
+      if (!acceptsEvent() || !knownConversationIds.current.has(conversationId) || conversationId === activeConversationIdRef.current || message.authorId === getId(user)) return;
       setUnreadCounts((current) => ({ ...current, [conversationId]: (current[conversationId] || 0) + 1 }));
     };
     const onReceipt = (event) => {
-      if (event.userId === getId(user)) setUnreadCounts((current) => ({
+      if (acceptsEvent() && knownConversationIds.current.has(event.conversationId) && event.userId === getId(user)) setUnreadCounts((current) => ({
         ...current,
         [event.conversationId]: Math.max(0, (current[event.conversationId] || 0) - (event.readCount || 0)),
       }));
@@ -432,93 +537,95 @@ function App() {
   }, [messages, showJumpLatest, activeChannelId]);
 
   const selectChannel = (channelId) => {
+    activeConversationIdRef.current = channelId;
     setActiveChannelId(channelId);
     setMobileMenuOpen(false);
     setSearch("");
     setReplyTarget(null);
     setMessages([]);
     setNextCursor(null);
+    setLoadingOlder(false);
   };
 
   const loadOlderMessages = async () => {
     if (!nextCursor || !activeChannel || loadingOlder) return;
+    const view = workspaceSession.current;
+    const conversationId = getId(activeChannel);
+    const current = () => workspaceSession.isCurrent(view) && activeConversationIdRef.current === conversationId;
     setLoadingOlder(true);
     const scrollArea = messageAreaRef.current;
     const previousHeight = scrollArea?.scrollHeight || 0;
     const previousTop = scrollArea?.scrollTop || 0;
     try {
-      const data = await request(`/api/channels/${getId(activeChannel)}/messages?limit=30&before=${encodeURIComponent(nextCursor)}`);
+      const data = await request(`/api/channels/${conversationId}/messages?limit=30&before=${encodeURIComponent(nextCursor)}`, { workspaceId: view.workspaceId });
+      if (!current()) return;
       setMessages((current) => [...(data.messages || []), ...current]);
       setNextCursor(data.nextCursor || null);
       setUnreadCounts((current) => ({ ...current, [getId(activeChannel)]: data.unreadCount || 0 }));
       window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
-        if (scrollArea) scrollArea.scrollTop = previousTop + scrollArea.scrollHeight - previousHeight;
+        if (current() && scrollArea) scrollArea.scrollTop = previousTop + scrollArea.scrollHeight - previousHeight;
       }));
     } catch (error) {
-      setNotice(error.message);
+      if (current()) setNotice(error.message);
     } finally {
-      setLoadingOlder(false);
+      if (current()) setLoadingOlder(false);
     }
   };
 
   const retryActiveConversation = async () => {
     const conversationId = activeChannelId;
-    if (!conversationId) return;
+    const view = workspaceSession.current;
+    if (!conversationId || !view.workspaceId) return;
+    const current = () => workspaceSession.isCurrent(view) && activeConversationIdRef.current === conversationId;
     setMessageLoadError("");
     setBusy(true);
     setStartupMessage("Reconnecting to your conversation…");
     const wakeTimer = window.setTimeout(() => {
-      setStartupMessage("Waking up server (free hosting can take up to 50–60 seconds)…");
+      if (current()) setStartupMessage("Waking up server (free hosting can take up to 50–60 seconds)…");
     }, 1800);
     try {
-      const data = await request(`/api/channels/${conversationId}/messages?limit=30`, { timeoutMs: 70000 });
-      if (activeConversationIdRef.current !== conversationId) return;
+      const data = await request(`/api/channels/${conversationId}/messages?limit=30`, { timeoutMs: 70000, workspaceId: view.workspaceId });
+      if (!current()) return;
       setMessages(data.messages || []);
       setUnreadCounts((current) => ({ ...current, [conversationId]: data.unreadCount || 0 }));
     } catch (error) {
-      if (activeConversationIdRef.current === conversationId) setMessageLoadError(error.message);
+      if (current()) setMessageLoadError(error.message);
     } finally {
       window.clearTimeout(wakeTimer);
-      setStartupMessage("");
-      setBusy(false);
+      if (current()) {
+        setStartupMessage("");
+        setBusy(false);
+      }
     }
   };
 
-  const deliverMessage = async (payload, pendingId) => {
+  const deliverMessage = async (payload, pendingId, view) => {
+    const current = () => workspaceSession.isCurrent(view) && activeConversationIdRef.current === payload.conversationId;
+    const usableSocket = socket?.connected && socketView.current?.view === view && socketView.current?.client === socket;
     try {
-      let message;
-      if (socket?.connected) {
-        try {
-          const result = await new Promise((resolve, reject) => {
-            socket.timeout(8000).emit("message:send", payload, (error, response) => {
-              if (error) reject(error);
-              else if (!response?.ok) reject(new Error(response?.message || "Message could not be sent."));
-              else resolve(response);
-            });
+      const message = await sendWorkspaceMessage({
+        payload, workspaceId: view.workspaceId, request,
+        isSameAccount: () => workspaceSession.isSameAccount(view),
+        sendOverSocket: usableSocket ? (body) => new Promise((resolve, reject) => {
+          socket.timeout(8000).emit("message:send", body, (error, response) => {
+            if (error) reject(error);
+            else if (!response?.ok) reject(Object.assign(new Error(response?.message || "Message could not be sent."), { code: response?.code }));
+            else resolve(response);
           });
-          message = result.message;
-        } catch {
-          message = (await request(`/api/channels/${payload.conversationId}/messages`, {
-            method: "POST",
-            body: JSON.stringify({ body: payload.body, replyToId: payload.replyToId, attachments: payload.attachments, clientMessageId: payload.clientMessageId }),
-          })).message;
-        }
-      } else {
-        message = (await request(`/api/channels/${payload.conversationId}/messages`, {
-          method: "POST",
-          body: JSON.stringify({ body: payload.body, replyToId: payload.replyToId, attachments: payload.attachments, clientMessageId: payload.clientMessageId }),
-        })).message;
-      }
-      setMessages((current) => {
-        const exists = current.some((item) => getId(item) === getId(message));
-        const withoutPending = current.filter((item) => getId(item) !== pendingId);
-        if (exists) return withoutPending.map((item) => getId(item) === getId(message) ? { ...item, deliveryState: "sent" } : item);
-        return [...withoutPending, { ...message, deliveryState: "sent" }];
+        }) : null,
+      });
+      if (current()) setMessages((messages) => {
+        const exists = messages.some((item) => getId(item) === getId(message));
+        const withoutPending = messages.filter((item) => getId(item) !== pendingId);
+        return exists ? withoutPending.map((item) => getId(item) === getId(message) ? { ...item, deliveryState: "sent" } : item)
+          : [...withoutPending, { ...message, deliveryState: "sent" }];
       });
       return true;
     } catch (error) {
-      setMessages((current) => current.map((item) => getId(item) === pendingId ? { ...item, deliveryState: "failed" } : item));
-      setNotice(error.message || "Message could not be sent.");
+      if (current()) {
+        setMessages((messages) => messages.map((item) => getId(item) === pendingId ? { ...item, deliveryState: "failed" } : item));
+        setNotice(error.message || "Message could not be sent.");
+      }
       return false;
     }
   };
@@ -527,6 +634,8 @@ function App() {
     event.preventDefault();
     const body = draft.trim();
     if ((!body && pendingUploads.length === 0) || !activeChannel || uploading) return;
+    const view = workspaceSession.current;
+    if (!view.workspaceId) return;
     const clientMessageId = crypto.randomUUID();
     const pendingId = `pending-${clientMessageId}`;
     const payload = {
@@ -543,12 +652,13 @@ function App() {
       createdAt: new Date().toISOString(), deliveryState: "pending",
     }]);
     setDraft("");
-    const delivered = await deliverMessage(payload, pendingId);
-    if (delivered) {
-      setReplyTarget(null);
-      setPendingUploads([]);
-    } else {
-      setDraft(body);
+    const delivered = await deliverMessage(payload, pendingId, view);
+    if (delivered && workspaceSession.isSameAccount(view)) {
+      setPendingUploads((uploads) => uploads.filter((upload) => !payload.attachments.includes(upload._id)));
+    }
+    if (workspaceSession.isCurrent(view) && activeConversationIdRef.current === payload.conversationId) {
+      if (delivered) setReplyTarget(null);
+      else setDraft((draft) => draft || body);
     }
   };
 
@@ -559,51 +669,64 @@ function App() {
       conversationId: String(message.channelId), body: message.body,
       replyToId: message.replyToId, attachments: (message.attachments || []).map((file) => file.uploadId || file._id).filter(Boolean),
       clientMessageId: message.clientMessageId,
-    }, pendingId);
+    }, pendingId, workspaceSession.current);
   };
 
   const openDirectMessage = async (person) => {
+    const view = workspaceSession.current;
     try {
       const data = await request("/api/conversations", {
         method: "POST",
+        workspaceId: view.workspaceId,
         body: JSON.stringify({ type: "dm", memberIds: [getId(person)] }),
       });
-      const conversation = data.conversation;
-      await loadWorkspace(getId(conversation));
-      setPanel(null);
+      if (!workspaceSession.isCurrent(view)) return;
+      await loadWorkspace(getId(data.conversation));
+      if (workspaceSession.isCurrent(view)) setPanel(null);
     } catch (error) {
       setNotice(error.message);
     }
   };
 
   const saveProfileStatus = async () => {
+    const view = workspaceSession.current;
     try {
       const data = await request("/api/me", {
         method: "PATCH",
+        workspaceId: view.workspaceId || null,
         body: JSON.stringify({ status: profileStatus }),
       });
-      setUser(data.user);
-      setNotice("Status updated.");
+      if (workspaceSession.isSameAccount(view)) {
+        setUser(data.user);
+        setNotice("Status updated.");
+      }
     } catch (error) {
       setNotice(error.message);
     }
   };
 
   const notifyTyping = (value) => {
-    if (!socket?.connected || !activeChannelId) return;
+    const view = workspaceSession.current;
+    if (!socket?.connected || !activeChannelId || socketView.current?.view !== view) return;
     socket.emit("message:typing", { conversationId: activeChannelId, active: Boolean(value) });
     window.clearTimeout(typingTimer.current);
     if (value) typingTimer.current = window.setTimeout(() => {
-      socket.emit("message:typing", { conversationId: activeChannelId, active: false });
+      if (workspaceSession.isCurrent(view) && socketView.current?.client === socket && socket.connected) {
+        socket.emit("message:typing", { conversationId: activeChannelId, active: false });
+      }
     }, 1200);
   };
 
-  const updateMessage = (messageId, path, options = {}) => request(`/api/messages/${messageId}${path}`, options)
-    .then((data) => {
-      setMessages((current) => current.map((item) => getId(item) === messageId ? data.message : item));
-      return data.message;
-    })
-    .catch((error) => setNotice(error.message));
+  const updateMessage = (messageId, path, options = {}) => {
+    const view = workspaceSession.current;
+    return request(`/api/messages/${messageId}${path}`, { ...options, workspaceId: view.workspaceId })
+      .then((data) => {
+        if (workspaceSession.isCurrent(view)) setMessages((messages) =>
+          messages.map((item) => getId(item) === messageId ? data.message : item));
+        return data.message;
+      })
+      .catch((error) => { if (workspaceSession.isCurrent(view)) setNotice(error.message); });
+  };
 
   const editMessage = (message) => {
     const body = window.prompt("Edit your message", message.body);
@@ -635,23 +758,25 @@ function App() {
 
   const uploadAttachment = async (file) => {
     if (!file) return;
+    const view = workspaceSession.current;
     setUploading(true);
     try {
       const formData = new FormData();
       formData.append("file", file);
       const data = await request("/api/uploads", { method: "POST", body: formData });
-      setPendingUploads((current) => [...current, data.upload]);
+      if (workspaceSession.isSameAccount(view)) setPendingUploads((current) => [...current, data.upload]);
     } catch (error) {
       setNotice(error.message);
     } finally {
-      setUploading(false);
+      if (workspaceSession.isSameAccount(view)) setUploading(false);
     }
   };
 
   const removePendingUpload = async (upload) => {
+    const view = workspaceSession.current;
     try {
       await request(`/api/uploads/${upload._id}`, { method: "DELETE" });
-      setPendingUploads((current) => current.filter((item) => item._id !== upload._id));
+      if (workspaceSession.isSameAccount(view)) setPendingUploads((current) => current.filter((item) => item._id !== upload._id));
     } catch (error) {
       setNotice(error.message);
     }
@@ -660,7 +785,10 @@ function App() {
   const logout = () => {
     localStorage.removeItem("relay_token");
     localStorage.removeItem("relay_user_id");
-    setUser(null);
+    setAccount(null);
+    knownConversationIds.current.clear();
+    activeConversationIdRef.current = "";
+    window.clearTimeout(typingTimer.current);
     setChannels([]);
     setMessages([]);
     setPeople([]);
@@ -673,6 +801,13 @@ function App() {
     setSearch("");
     setSearchResults(null);
     setReplyTarget(null);
+    setNextCursor(null);
+    setPendingUploads([]);
+    setUploading(false);
+    setLoadingOlder(false);
+    setTypingUsers([]);
+    setSearchBusy(false);
+    setBusy(false);
     setPanel(null);
     setSessionError("");
     setStartupError("");
@@ -697,7 +832,8 @@ function App() {
       </div>
     </div>
   );
-  if (!user) return <AuthScreen onAuthenticated={(nextUser) => { localStorage.setItem("relay_user_id", nextUser.id); setSessionError(""); setUser(nextUser); }} />;
+  const renderedView = workspaceSession.current;
+  if (!user) return <AuthScreen onAuthenticated={(nextUser) => { localStorage.setItem("relay_user_id", nextUser.id); setSessionError(""); setAccount(nextUser); }} />;
 
   return (
     <div className="app-shell">
@@ -711,8 +847,8 @@ function App() {
           type="button"
           onClick={() => setPanel("workspaces")}
         >
-          <span className="workspace-avatar">{(user.workspaceName || "My workspace").slice(0, 1).toUpperCase()}</span>
-          <span>{user.workspaceName || "My workspace"}</span>
+          <span className="workspace-avatar">{activeWorkspaceName.slice(0, 1).toUpperCase()}</span>
+          <span>{activeWorkspaceName}</span>
           <ChevronDown size={15} />
         </button>
         <div className="topbar-actions">
@@ -873,6 +1009,7 @@ function App() {
         <ChannelModal
           onClose={() => setPanel(null)}
           onCreated={async (channel) => {
+            if (!workspaceSession.isCurrent(renderedView)) return;
             setPanel(null);
             await loadWorkspace(getId(channel));
           }}
@@ -883,8 +1020,9 @@ function App() {
           people={people.filter((person) => getId(person) !== getId(user))}
           onClose={() => setPanel(null)}
           onCreated={async (conversation) => {
+            if (!workspaceSession.isCurrent(renderedView)) return;
             await loadWorkspace(getId(conversation));
-            setPanel(null);
+            if (workspaceSession.isCurrent(renderedView)) setPanel(null);
           }}
         />
       )}
@@ -894,7 +1032,7 @@ function App() {
           people={people}
           user={user}
           onClose={() => setPanel(null)}
-          onChanged={() => loadWorkspace(activeChannelId)}
+          onChanged={() => { if (workspaceSession.isCurrent(renderedView)) return loadWorkspace(activeChannelId); }}
         />
       )}
       {panel === "people" && (
@@ -926,8 +1064,20 @@ function App() {
           </button>
         </Modal>
       )}
-      {panel === "invite" && <InviteModal onClose={() => setPanel(null)} onInvited={(data) => { if (data.members) setPeople(data.members.map((member) => member.userId).filter(Boolean).map((person) => ({ ...person, id: getId(person) }))); void loadWorkspace(activeChannelId); }} />}
-      {panel === "workspaces" && <WorkspaceModal workspaces={workspaces} activeWorkspaceId={activeWorkspaceId} onClose={() => setPanel(null)} onJoined={(data) => { setWorkspaces(data.workspaces || []); setNotice(`Added ${data.workspace?.name || "workspace"}. Switch to it from this menu.`); setPanel(null); }} onSwitch={(workspace) => { localStorage.setItem(`relay_active_workspace_${user.id}`, String(workspace._id)); setActiveWorkspaceId(String(workspace._id)); setUser((current) => ({ ...current, workspaceId: String(workspace._id), workspaceName: workspace.name })); setChannels([]); setMessages([]); setActiveChannelId(""); setPanel(null); void loadWorkspace(""); }} />}
+      {panel === "invite" && <InviteModal onClose={() => setPanel(null)} onInvited={(data) => { if (!workspaceSession.isCurrent(renderedView)) return; if (data.members) setPeople(data.members.map((member) => member.userId).filter(Boolean).map((person) => ({ ...person, id: getId(person) }))); void loadWorkspace(activeChannelId); }} />}
+      {panel === "workspaces" && <WorkspaceModal
+        workspaces={workspaces}
+        activeWorkspaceId={activeWorkspaceId}
+        onClose={() => setPanel(null)}
+        onJoined={(data) => {
+          if (!workspaceSession.isCurrent(renderedView)) return;
+          setWorkspaces(data.workspaces || []);
+          if (!activeWorkspaceId) selectWorkspace(data.workspace);
+          setNotice(`Added ${data.workspace?.name || "workspace"}. Switch to it from this menu.`);
+          setPanel(null);
+        }}
+        onSwitch={(workspace) => { selectWorkspace(workspace); setPanel(null); }}
+      />}
       {panel === "notifications" && (
         <Modal title="Notifications" onClose={() => setPanel(null)}>
           <div className="notification-list">
@@ -960,8 +1110,10 @@ function App() {
               type="button"
               onClick={async () => {
                 await request("/api/notifications/read-all", {
+                  workspaceId: null,
                   method: "PATCH",
                 });
+                if (!workspaceSession.isSameAccount(renderedView)) return;
                 setNotifications((current) =>
                   current.map((item) => ({ ...item, read: true })),
                 );
@@ -1002,7 +1154,7 @@ function App() {
               <button className="secondary-button" type="button" onClick={saveProfileStatus}>Save status</button>
               <div className="settings-row">
                 <span>Workspace</span>
-                <strong>{user.workspaceName || "My workspace"}</strong>
+                <strong>{activeWorkspaceName}</strong>
               </div>
               <div className="settings-row">
                 <span>Updates</span>

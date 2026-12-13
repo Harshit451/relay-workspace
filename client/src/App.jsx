@@ -14,6 +14,7 @@ import MembersModal from "./components/Modals/MembersModal.jsx";
 import GroupModal from "./components/Modals/GroupModal.jsx";
 import InviteModal from "./components/Modals/InviteModal.jsx";
 import WorkspaceModal from "./components/Modals/WorkspaceModal.jsx";
+import MembershipModal from "./components/Modals/MembershipModal.jsx";
 import {
   Bell,
   ChevronDown,
@@ -100,7 +101,12 @@ function App() {
   const activeConversationIdRef = useRef("");
   const knownConversationIds = useRef(new Set());
 
-  const activeWorkspaceName = workspaces.find((workspace) => getId(workspace) === activeWorkspaceId)?.name || "Workspaces";
+  const activeWorkspace = workspaces.find((workspace) => getId(workspace) === activeWorkspaceId);
+  const activeWorkspaceName = activeWorkspace?.name || "Workspaces";
+  const ownerNames = activeWorkspace?.members.filter(({ role }) => role === "owner")
+    .map(({ userId }) => userId?.name).filter(Boolean).join(", ");
+  const roleLabels = new Map(activeWorkspace?.members.map(({ userId, role }) =>
+    [getId(userId), role === "owner" ? "Owner" : role === "member" ? "Member" : ""]));
   const activeChannel =
     channels.find((channel) => getId(channel) === activeChannelId) || null;
   const conversationLabel = (conversation) => {
@@ -331,7 +337,15 @@ function App() {
     const current = (handler) => (...args) => {
       if (workspaceSession.isCurrent(view) && socketView.current?.client === client) handler(...args);
     };
-    const onConnect = () => setSocketStatus("connected");
+    let connectedBefore = false;
+    const onConnect = () => {
+      setSocketStatus("connected");
+      if (connectedBefore) {
+        void refreshWorkspaceList(user, view);
+        void refreshNotifications(view);
+      }
+      connectedBefore = true;
+    };
     const onDisconnect = () => setSocketStatus("reconnecting");
     const onConnectError = (error) => {
       setSocketStatus("reconnecting");
@@ -510,6 +524,25 @@ function App() {
   useEffect(() => {
     if (user && activeWorkspaceId) void loadWorkspace("");
   }, [user?.id, activeWorkspaceId]);
+
+  // A removed account with no other workspace cannot receive socket events.
+  useEffect(() => {
+    if (!user || activeWorkspaceId || !startupError) return;
+    const view = workspaceSession.current;
+    let checking = false;
+    const check = async () => {
+      if (checking || document.hidden || !workspaceSession.isCurrent(view)) return;
+      checking = true;
+      await Promise.all([refreshWorkspaceList(user, view), refreshNotifications(view)]);
+      checking = false;
+    };
+    const timer = window.setInterval(check, 15000);
+    window.addEventListener("focus", check);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", check);
+    };
+  }, [user?.id, activeWorkspaceId, startupError]);
 
   useEffect(() => {
     if (!user || !activeWorkspaceId || !activeChannelId) return undefined;
@@ -920,6 +953,7 @@ function App() {
         </div>
         <button
           className="workspace-switcher"
+          aria-label={`Workspaces · ${activeWorkspaceName}`}
           type="button"
           onClick={() => setPanel("workspaces")}
         >
@@ -1127,7 +1161,7 @@ function App() {
                   {person.initials}
                 </span>
                 <div>
-                  <strong>{person.name}</strong>
+                  <strong>{person.name} <small className="membership-role">{roleLabels.get(getId(person))}</small></strong>
                   <span>{person.email}</span>
                 </div>
                 <span className="presence-label">{person.presence === "online" ? (person.status || "Online") : person.lastSeenAt ? `Last seen ${formatDate(person.lastSeenAt)}` : "Offline"}</span>
@@ -1142,10 +1176,32 @@ function App() {
           >
             Invite someone <UserPlus size={16} />
           </button>
+          {activeWorkspace && <button className="secondary-button membership-link" onClick={() => setPanel("membership")}>Workspace membership</button>}
         </Modal>
       )}
       {panel === "invite" && <InviteModal key={activeWorkspaceId} workspaceId={activeWorkspaceId} onClose={() => setPanel(null)} onInvited={(data) => { if (!workspaceSession.isCurrent(renderedView)) return; if (data.members) setPeople(data.members.map((member) => member.userId).filter(Boolean).map((person) => ({ ...person, id: getId(person) }))); void loadWorkspace(activeChannelId); }} />}
+      {(panel === "membership" || panel === "history") && <MembershipModal
+        key={panel === "history" ? "history" : activeWorkspaceId}
+        workspace={panel === "membership" ? activeWorkspace : null}
+        workspaces={workspaces}
+        userId={getId(user)}
+        socket={socket}
+        onRefresh={() => {
+          if (!workspaceSession.isCurrent(renderedView)) return;
+          void refreshWorkspaceList(user, renderedView).then((selected) => {
+            if (workspaceSession.isCurrent(renderedView) && selected) {
+              setPeople(selected.members.map(({ userId }) => userId).filter(Boolean)
+                .map((person) => ({ ...person, id: getId(person) })));
+            }
+          });
+          void refreshNotifications(renderedView);
+        }}
+        onClose={() => setPanel(null)}
+      />}
       {panel === "workspaces" && <WorkspaceModal
+        ownerNames={ownerNames}
+        onMembership={() => setPanel("membership")}
+        onHistory={() => setPanel("history")}
         workspaces={workspaces}
         activeWorkspaceId={activeWorkspaceId}
         onClose={() => setPanel(null)}
@@ -1160,6 +1216,7 @@ function App() {
       />}
       {panel === "notifications" && (
         <Modal title="Notifications" onClose={() => setPanel(null)}>
+          <button className="secondary-button membership-link" onClick={() => setPanel("history")}>My membership history</button>
           <div className="notification-list">
             {notifications.length === 0 ? (
               <div className="empty-modal">You're all caught up.</div>
@@ -1234,6 +1291,13 @@ function App() {
                 <span>Workspace</span>
                 <strong>{activeWorkspaceName}</strong>
               </div>
+              {activeWorkspace && <>
+                <div className="settings-row">
+                  <span>Owner</span>
+                  <strong>{ownerNames || "Unavailable"}</strong>
+                </div>
+                <button className="secondary-button" onClick={() => setPanel("membership")}>Workspace membership</button>
+              </>}
               <div className="settings-row">
                 <span>Updates</span>
                 <strong>Live refresh enabled</strong>

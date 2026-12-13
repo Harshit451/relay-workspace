@@ -3,7 +3,7 @@ import { KeyRound } from "lucide-react";
 import Modal from "../Modal.jsx";
 import { request } from "../../services/api.js";
 
-export default function WorkspaceModal({ onClose, onJoined, onSwitch, workspaces = [], activeWorkspaceId = "" }) {
+export default function WorkspaceModal({ onClose, onJoined, onSwitch, onMembership, onHistory, ownerNames, workspaces = [], activeWorkspaceId = "" }) {
   const [inviteCode, setInviteCode] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -25,6 +25,13 @@ export default function WorkspaceModal({ onClose, onJoined, onSwitch, workspaces
       {workspaces.map((workspace) => <button key={workspace._id} className={`workspace-option ${String(workspace._id) === String(activeWorkspaceId) ? "selected" : ""}`} type="button" onClick={() => onSwitch(workspace)}>
         <span className="workspace-avatar">{(workspace.name || "W").slice(0, 1).toUpperCase()}</span><span>{workspace.name}</span>{String(workspace._id) === String(activeWorkspaceId) && <small>Current</small>}
       </button>)}
+    </div>
+    <div className="membership-actions">
+      {activeWorkspaceId && <>
+        <p>Owner · {ownerNames || "Unavailable"}</p>
+        <button className="secondary-button" disabled={busy} onClick={onMembership}>Workspace membership</button>
+      </>}
+      <button className="secondary-button" disabled={busy} onClick={onHistory}>My membership history</button>
     </div>
     <form className="modal-form" onSubmit={join}>
       <p className="modal-copy">Join a teammate’s workspace with an invite code.</p>

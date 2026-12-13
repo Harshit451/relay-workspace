@@ -231,7 +231,7 @@ export async function startRelayHarness({ transactions = true, protectedAssets =
     const tokenFor = (user) => jwt.sign({ sub: String(user._id) }, secret);
 
     return {
-      ...models, io, errors, base, tokenFor, stop, mongoose, storage,
+      ...models, app, io, errors, base, tokenFor, stop, mongoose, storage,
       async request(url, { token, workspaceId, method = 'GET', body } = {}) {
         const headers = {};
         if (token !== undefined) headers.Authorization = 'Bearer ' + token;

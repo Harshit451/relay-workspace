@@ -1020,7 +1020,7 @@ p {
 .workspace-list { display: grid; gap: 6px; margin-bottom: 18px; }
 .workspace-option { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px; border: 1px solid #273646; border-radius: 8px; background: #111c28; color: #d7e1ed; text-align: left; }
 .workspace-option.selected { border-color: #587ba5; background: #1b2b3e; }
-.workspace-option > span:nth-child(2) { flex: 1; }
+.workspace-option > span:nth-child(2) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .workspace-option small { color: #91a8c0; }
 .loading-state,
 .empty-state {
@@ -1342,6 +1342,7 @@ p {
   animation: fade-in 0.2s ease;
 }
 .modal-card {
+  min-width: 0;
   width: min(100%, 460px);
   max-height: min(680px, 90vh);
   overflow-y: auto;
@@ -1352,6 +1353,38 @@ p {
   box-shadow: 0 25px 80px rgba(0, 0, 0, 0.45);
   animation: modal-in 0.25s ease;
 }
+.membership-dialog {
+  width: min(520px, 94vw);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.membership-dialog::backdrop {
+  background: rgba(5, 9, 14, 0.72);
+  backdrop-filter: blur(8px);
+}
+.membership-dialog h2:focus { outline: none; }
+.membership-dialog h3 { margin: 22px 0 8px; font-size: 15px; }
+.membership-dialog article {
+  display: grid;
+  gap: 5px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+.membership-dialog article > button { justify-self: start; margin-top: 5px; }
+.membership-dialog article p { margin: 0; white-space: pre-wrap; }
+.membership-dialog time { color: #a9b9cd; font-size: 12px; }
+.membership-role { color: #9ac4ff; font-size: 12px; margin-left: 4px; }
+.membership-link { margin-top: 14px; }
+.membership-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.membership-actions p { width: 100%; margin: 0; overflow-wrap: anywhere; font-size: 14px; }
+.directory-person > div { min-width: 0; overflow-wrap: anywhere; }
 .modal-header {
   display: flex;
   align-items: center;
@@ -1550,7 +1583,15 @@ p {
   .brand-lockup {
     width: auto;
   }
-  .workspace-switcher,
+  .workspace-switcher { min-width: 0; margin-left: 8px; }
+  .workspace-switcher > span:nth-child(2) {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .workspace-switcher .workspace-avatar { display: none; }
+  .people-directory .directory-person { flex-wrap: wrap; }
+  .people-directory .directory-person > div { flex-basis: 65%; }
   .topbar-actions {
     display: none;
   }

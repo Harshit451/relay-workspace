@@ -1,3 +1,4 @@
+import RelayScene from "./RelayScene.jsx";
 import { useState } from "react";
 import { request } from "../services/api.js";
 
@@ -36,36 +37,13 @@ function AuthScreen({ onAuthenticated }) {
     <div className="auth-shell">
       <div className="auth-visual">
         <div className="auth-brand">
-          <span className="brand-mark">R</span>
+          <span className="brand-mark" aria-hidden="true" />
           <span>relay</span>
         </div>
+        <RelayScene />
         <div className="auth-quote">
-          <span className="quote-mark">“</span>
-          <h1>Good work gets better when everyone can see the thread.</h1>
-          <p>
-            A calm, focused space for the conversations behind your best work.
-          </p>
-          <div className="auth-presence">
-            <span
-              className="avatar avatar-sm"
-              style={{ background: "#e8a15b" }}
-            >
-              MC
-            </span>
-            <span
-              className="avatar avatar-sm"
-              style={{ background: "#d77bb2" }}
-            >
-              PS
-            </span>
-            <span
-              className="avatar avatar-sm"
-              style={{ background: "#6a9fe8" }}
-            >
-              NW
-            </span>
-            <span>A focused home for your team</span>
-          </div>
+          <h1>One space. <span>Every thread.</span></h1>
+          <p>Bring your team’s channels, messages and files together.</p>
         </div>
       </div>
       <div className="auth-card">
@@ -74,7 +52,7 @@ function AuthScreen({ onAuthenticated }) {
           <h2>
             {mode === "login"
               ? "Welcome back"
-              : "Create your workspace account"}
+              : "Create your account"}
           </h2>
           <p className="auth-subtitle">
             {mode === "login"
@@ -131,7 +109,7 @@ function AuthScreen({ onAuthenticated }) {
                 : mode === "login"
                   ? "Sign in"
                   : "Create account"}
-              <span>→</span>
+              <span aria-hidden="true">→</span>
             </button>
           </form>
           <div className="auth-switch">

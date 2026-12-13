@@ -1,3 +1,4 @@
+import RelayScene from "./RelayScene.jsx";
 import { Search } from "lucide-react";
 import ProtectedAttachment, { legacyAttachmentUrl } from "./ProtectedAttachment.jsx";
 
@@ -43,9 +44,9 @@ export default function MessageList({ messageAreaRef, setShowJumpLatest, loadOld
               <div className="loading-state">Searching message history…</div>
             ) : visibleMessages.length === 0 ? (
               <div className="empty-state">
-                <div className="empty-icon">
-                  <Search size={22} />
-                </div>
+                {search ? (
+                  <div className="empty-icon"><Search size={22} /></div>
+                ) : <RelayScene />}
                 <h3>
                   {search ? "No messages found" : activeChannel?.type === "channel" ? `Welcome to #${activeChannel.name}` : "Start the conversation"}
                 </h3>

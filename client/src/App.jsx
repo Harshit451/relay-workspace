@@ -948,7 +948,7 @@ function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="brand-lockup">
-          <div className="brand-mark">R</div>
+          <div className="brand-mark" aria-hidden="true" />
           <span>relay</span>
         </div>
         <button
@@ -976,7 +976,7 @@ function App() {
             {unreadCount > 0 && <span className="notification-dot" />}
           </button>
           <button
-            className="profile-chip"
+            className="profile-chip" aria-label={`Settings · ${user.name}`}
             type="button"
             onClick={() => setPanel("settings")}
           >

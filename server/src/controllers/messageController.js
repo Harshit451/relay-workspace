@@ -9,32 +9,47 @@ export const createMessageController = ({ mongoose, Message, Upload, User, Notif
       throw new Error('The reply target is not available in this conversation.');
     }
   }
-  const uploads = [];
-  if (Array.isArray(attachmentIds) && attachmentIds.length) {
-    if (attachmentIds.length > 5 || !attachmentIds.every(mongoose.isValidObjectId)) throw new Error('Choose up to five valid attachments.');
-    const owned = await Upload.find({ _id: { $in: attachmentIds }, ownerId: user._id, attachedAt: null });
-    if (owned.length !== attachmentIds.length) throw new Error('One or more attachments are no longer available.');
-    uploads.push(...owned.map((item) => ({ uploadId: item._id, url: item.url, publicId: item.publicId, resourceType: item.resourceType, name: item.name, mimeType: item.mimeType, size: item.size })));
-  }
+  const ids = Array.isArray(attachmentIds) ? attachmentIds : [];
+  if (ids.length > 5 || !ids.every(mongoose.isObjectIdOrHexString)) throw new Error('Choose up to five valid attachments.');
   const messageBody = String(body || '').trim();
   if (messageBody.length > 2000) throw new Error('Message is too long.');
-  if (!messageBody && !uploads.length) throw new Error('Add a message or an attachment.');
-  let message;
-  try {
-    message = await Message.create({
+  if (!messageBody && !ids.length) throw new Error('Add a message or an attachment.');
+  const pending = { _id: { $in: ids }, ownerId: user._id, attachedAt: null };
+  const clientFilter = { channelId: conversation._id, authorId: user._id, clientMessageId: clientId };
+  const persist = async (session) => {
+    if (clientId && session) {
+      const previous = await Message.findOne(clientFilter).session(session);
+      if (previous) return { message: previous, created: false };
+    }
+    const owned = ids.length ? await Upload.find(pending).session(session) : [];
+    if (owned.length !== ids.length) throw new Error('One or more attachments are no longer available.');
+    const attachments = owned.map(({ _id, url, deliveryType, publicId, resourceType, format, name, mimeType, size }) => ({
+      uploadId: _id, url, deliveryType, publicId, resourceType, format, name, mimeType, size,
+    }));
+    const [message] = await Message.create([{
       channelId: conversation._id, authorId: user._id, authorName: user.name,
       authorInitials: user.initials, avatarColor: user.avatarColor,
-      body: messageBody, attachments: uploads, ...(clientId ? { clientMessageId: clientId } : {}),
+      body: messageBody, attachments, ...(clientId ? { clientMessageId: clientId } : {}),
       replyToId: replyToId || null, readBy: [user._id],
-    });
+    }], { session });
+    if (ids.length) {
+      const claimed = await Upload.updateMany(pending, { $set: { attachedAt: message.createdAt } }, { session });
+      if (claimed.modifiedCount !== ids.length) throw new Error('One or more attachments are no longer available.');
+    }
+    return { message, created: true };
+  };
+  let result;
+  try {
+    result = ids.length ? await mongoose.connection.transaction(persist) : await persist(null);
   } catch (error) {
     if (error.code === 11000 && clientId) {
-      const existing = await Message.findOne({ channelId: conversation._id, authorId: user._id, clientMessageId: clientId });
+      const existing = await Message.findOne(clientFilter);
       if (existing) return existing;
     }
     throw error;
   }
-  if (uploads.length) await Upload.updateMany({ _id: { $in: attachmentIds } }, { $set: { attachedAt: message.createdAt } });
+  const { message, created } = result;
+  if (!created) return message;
   conversation.lastMessageAt = message.createdAt;
   await conversation.save();
   const messageText = String(body || '');
@@ -50,12 +65,16 @@ export const createMessageController = ({ mongoose, Message, Upload, User, Notif
         if (people.length) {
           const notifications = await Notification.insertMany(people.map((person) => ({
             userId: person._id,
+            workspaceId: conversation.workspaceId,
+            conversationId: conversation._id,
+            messageId: message._id,
+            sourceType: mentionedEmails.has(person.email) ? 'mention' : 'message',
             title: mentionedEmails.has(person.email)
               ? 'You were mentioned by ' + user.name
               : 'New message from ' + user.name,
             body: messageText.slice(0, 500),
           })));
-          await audience.notifications(conversation, notifications, user._id);
+          await audience.notifications(conversation, message._id, notifications, user._id);
         }
       }
     } catch (error) {

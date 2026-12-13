@@ -1,8 +1,10 @@
 const privateTypes = ['dm', 'group'];
 
-export const visibleConversationFilter = (workspaceId, userId) => ({
-  workspaceId,
+export const visibleConversationAudience = (userId) => ({
   $or: [{ type: 'channel' }, { type: { $in: privateTypes }, memberIds: userId }],
+});
+export const visibleConversationFilter = (workspaceId, userId) => ({
+  workspaceId, ...visibleConversationAudience(userId),
 });
 
 export const createConversationAccess = ({ mongoose, Conversation }) => async (id, userId, workspaceId) => {

@@ -1,4 +1,5 @@
 import { Paperclip, Send, X } from "lucide-react";
+import ProtectedAttachment from "./ProtectedAttachment.jsx";
 
 export default function MessageComposer({ replyTarget, setReplyTarget, pendingUploads, removePendingUpload, uploadInput, uploading, uploadAttachment, draft, setDraft, notifyTyping, activeChannel, conversationLabel, sendMessage, socketStatus }) {
   return (
@@ -13,6 +14,8 @@ export default function MessageComposer({ replyTarget, setReplyTarget, pendingUp
               <div className="pending-uploads">
                 {pendingUploads.map((file) => (
                   <span key={file._id}>
+                    {file.deliveryType === "authenticated" && file.mimeType?.startsWith("image/") &&
+                      <ProtectedAttachment file={file} path={`/api/uploads/${file._id}/content`} pending />}
                     {file.name}
                     <button type="button" onClick={() => removePendingUpload(file)} aria-label={`Remove ${file.name}`}><X size={12} /></button>
                   </span>

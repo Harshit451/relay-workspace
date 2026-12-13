@@ -1,8 +1,10 @@
 import { findOrCreateDirectConversation, grantWorkspaceMembership, lockWorkspace, membershipTransaction, retiredCodeHash, rosterMember, unusedInviteCode } from '../utils/workspaceMembership.js';
+import { createNotificationAccess } from '../utils/notificationAccess.js';
 
 export function registerRoutes(router, dependencies) {
   const { mongoose, User, Workspace, Conversation, Notification, Invite, auth, requireWorkspace, safeAsync, email, asUser, audience } = dependencies;
   const models = { User, Workspace, Conversation };
+  const notifications = createNotificationAccess({ Notification, Workspace, Conversation });
   const publicFields = '-inviteCode -inviteCodeDisabled';
   const populatedWorkspace = (id) => Workspace.findById(id).select(publicFields).populate('members.userId', 'name email initials avatarColor avatarUrl status presence lastSeenAt').lean();
   const emitWorkspaceUpdated = async (workspace) => {
@@ -21,7 +23,8 @@ export function registerRoutes(router, dependencies) {
     res.json({ people: people.map(asUser) });
   }));
   router.get('/api/notifications', auth, safeAsync(async (req, res) => {
-    res.json({ notifications: await Notification.find({ userId: req.user._id }).sort({ createdAt: -1 }).limit(20).lean() });
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ notifications: await notifications.list(req.user._id) });
   }));
   const codeState = (workspace) => {
     const inviteCodeEnabled = workspace.inviteCodeDisabled !== true && Boolean(workspace.inviteCode?.trim());
@@ -57,7 +60,7 @@ export function registerRoutes(router, dependencies) {
     return res.json({ invitation: result });
   }));
   router.patch('/api/notifications/read-all', auth, safeAsync(async (req, res) => {
-    await Notification.updateMany({ userId: req.user._id, read: false }, { $set: { read: true } });
+    await notifications.markAllRead(req.user._id);
     return res.json({ ok: true });
   }));
   router.post('/api/invites', auth, requireWorkspace, safeAsync(async (req, res) => {

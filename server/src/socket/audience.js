@@ -65,11 +65,16 @@ export function createSocketAudience({ io, Workspace, Conversation, room, userRo
         await deliver(rooms, recipients, event, payload, { workspaceId: accountWide ? null : workspaceId });
       });
     },
-    notifications(conversation, notifications, authorId) {
+    notifications(conversation, messageId, notifications, authorId) {
       return withAudience(async () => {
         const { recipients } = await conversationMembers(conversation);
         if (!recipients.has(String(authorId))) return;
-        const byUser = new Map(notifications.map((notice) => [String(notice.userId), notice]));
+        const byUser = new Map(notifications.filter((notice) =>
+          ['mention', 'message'].includes(notice.sourceType) &&
+          String(notice.workspaceId) === String(conversation.workspaceId) &&
+          String(notice.conversationId) === String(conversation._id) &&
+          String(notice.messageId) === String(messageId),
+        ).map((notice) => [String(notice.userId), notice]));
         const rooms = [...byUser.keys()].filter((id) => recipients.has(id)).map(userRoom);
         if (!rooms.length) return;
         for (const socket of await io.in(rooms).fetchSockets()) {

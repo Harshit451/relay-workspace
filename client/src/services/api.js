@@ -1,7 +1,7 @@
 const API_BASE_URL = (import.meta.env?.VITE_API_URL || "").replace(/\/$/, "");
 
 export const request = async (path, options = {}) => {
-  const { timeoutMs = 15000, workspaceId, ...fetchOptions } = options;
+  const { timeoutMs = 15000, workspaceId, responseType, signal, ...fetchOptions } = options;
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
   const token = localStorage.getItem("relay_token");
@@ -10,7 +10,7 @@ export const request = async (path, options = {}) => {
   try {
     const response = await fetch(`${API_BASE_URL}${path}`, {
       ...fetchOptions,
-      signal: controller.signal,
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       headers: {
         ...(fetchOptions.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -18,6 +18,7 @@ export const request = async (path, options = {}) => {
         ...(fetchOptions.headers || {}),
       },
     });
+    if (response.ok && responseType === "blob") return await response.blob();
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       const error = new Error(data.message || data.error || `Request failed with status ${response.status}.`);

@@ -24,6 +24,8 @@ import { registerSocketHandlers } from '../../server/src/socket/index.js';
 import { seedStarterChannels } from '../../server/src/utils/seed.js';
 import { uploadFile } from '../../server/src/middleware/uploadMiddleware.js';
 import { handleError } from '../../server/src/middleware/errorHandler.js';
+import { createProtectedAssetStore } from '../../server/src/utils/attachmentStorage.js';
+import { v2 as cloudinarySdk } from 'cloudinary';
 
 const loopback = '127.0.0.1';
 const listen = async (server) => {
@@ -116,7 +118,7 @@ async function startMongo({ transactions }) {
   }
 }
 
-export async function startRelayHarness({ transactions = true } = {}) {
+export async function startRelayHarness({ transactions = true, protectedAssets = false } = {}) {
   assert.equal(mongoose.connection.readyState, 0);
   const mongo = await startMongo({ transactions });
   const secret = 'isolated-relay-test-' + randomUUID();
@@ -160,14 +162,48 @@ export async function startRelayHarness({ transactions = true } = {}) {
     const asMessage = (message) => ({
       ...message.toObject(), _id: String(message._id), authorId: String(message.authorId), channelId: String(message.channelId),
     });
-    const cloudinary = { uploader: {
-      upload_stream(_options, callback) {
-        return { end: () => callback(null, {
-          secure_url: 'https://example.invalid/synthetic-file', public_id: randomUUID(), resource_type: 'image',
-        }) };
+    const blobs = new Map();
+    const storage = { downloads: [], uploads: [], deletions: [], failure: null };
+    const cloudinary = {
+      config: () => ({ cloud_name: 'relay-test' }),
+      utils: { private_download_url(publicId, format, options) {
+        if (storage.failure === 'url') return 'http://127.0.0.1:9/';
+        return cloudinarySdk.utils.private_download_url(publicId, format, {
+          ...options, api_key: 'synthetic-key', api_secret: 'synthetic-signing-secret',
+        });
+      } },
+      uploader: {
+        upload_stream(options, callback) {
+          return { end: (buffer) => {
+            storage.uploads.push(options);
+            const publicId = 'relay-chat/' + randomUUID();
+            const isImage = buffer[0] === 137;
+            blobs.set(publicId, buffer);
+            callback(null, {
+              secure_url: 'https://example.invalid/must-not-be-disclosed',
+              public_id: publicId, resource_type: isImage ? 'image' : 'raw',
+              type: storage.failure === 'public' ? 'upload' : 'authenticated', format: isImage ? 'png' : undefined,
+            });
+          } };
+        },
+        async destroy(publicId, options) {
+          storage.deletions.push({ publicId, options });
+          blobs.delete(publicId);
+          return { result: 'ok' };
+        },
       },
-      destroy: async () => ({ result: 'ok' }),
-    } };
+    };
+    // Keep the original public-asset compatibility scenarios separate from protected delivery.
+    const assetStore = protectedAssets ? createProtectedAssetStore(cloudinary, async (url, options) => {
+      storage.downloads.push({ url, options });
+      if (storage.failure === 'provider') return new Response(null, { status: 502 });
+      if (storage.failure === 'redirect') return Response.redirect('http://127.0.0.1:9/');
+      if (storage.failure === 'oversize') return new Response('bytes', { headers: { 'content-length': '10485761' } });
+      const data = blobs.get(url.searchParams.get('public_id'));
+      return data ? new Response(data) : new Response(null, { status: 404 });
+    }) : { upload: async () => ({
+      url: 'https://example.invalid/synthetic-file', publicId: randomUUID(), resourceType: 'image',
+    }) };
     const text = (value, name, limit) => {
       const result = String(value || '').trim();
       if (!result || result.length > limit) throw new Error(name + ' is invalid.');
@@ -175,7 +211,7 @@ export async function startRelayHarness({ transactions = true } = {}) {
     };
     const deps = {
       ...models, io, mongoose, bcrypt, jwt, secret, authenticateAccount, resolveWorkspace, auth, requireWorkspace, canAccess,
-      room, userRoom, workspaceRoom, audience, asUser, asMessage, cloudinary, uploadFile, seedStarterChannels, text,
+      room, userRoom, workspaceRoom, audience, asUser, asMessage, cloudinary, assetStore, uploadFile, seedStarterChannels, text,
       email: (value) => String(value || '').trim().toLowerCase(),
       initials: (name) => name.slice(0, 2).toUpperCase(), colors: ['#123456'],
       safeAsync: (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next),
@@ -193,7 +229,7 @@ export async function startRelayHarness({ transactions = true } = {}) {
     const tokenFor = (user) => jwt.sign({ sub: String(user._id) }, secret);
 
     return {
-      ...models, io, errors, base, tokenFor, stop, mongoose,
+      ...models, io, errors, base, tokenFor, stop, mongoose, storage,
       async request(url, { token, workspaceId, method = 'GET', body } = {}) {
         const headers = {};
         if (token !== undefined) headers.Authorization = 'Bearer ' + token;

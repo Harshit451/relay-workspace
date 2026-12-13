@@ -717,6 +717,17 @@ p {
   border-radius: 8px;
   object-fit: cover;
 }
+.protected-attachment {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  max-width: 100%;
+}
+.pending-uploads .protected-attachment img {
+  max-width: 44px;
+  max-height: 44px;
+  object-fit: contain;
+}
 .pending-uploads {
   display: flex;
   flex-wrap: wrap;

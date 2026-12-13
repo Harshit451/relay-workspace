@@ -11,10 +11,12 @@ const messageSchema = new Schema({
   body: { type: String, default: '', trim: true, maxlength: 2000 },
   clientMessageId: { type: String, maxlength: 100 },
   attachments: [{
-    url: { type: String, required: true },
+    url: { type: String, required() { return this.deliveryType !== 'authenticated'; } },
     publicId: { type: String, default: '' },
     uploadId: { type: Schema.Types.ObjectId, ref: 'Upload', default: null },
     resourceType: { type: String, default: 'image' },
+    deliveryType: { type: String, enum: ['upload', 'authenticated'] },
+    format: String,
     name: { type: String, maxlength: 255, default: '' },
     mimeType: { type: String, maxlength: 120, default: '' },
     size: { type: Number, min: 0, default: 0 },

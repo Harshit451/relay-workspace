@@ -1,6 +1,7 @@
 import { Search } from "lucide-react";
+import ProtectedAttachment, { legacyAttachmentUrl } from "./ProtectedAttachment.jsx";
 
-export default function MessageList({ messageAreaRef, setShowJumpLatest, loadOlderMessages, firstUnreadMessage, jumpToUnread, nextCursor, loadingOlder, busy, startupMessage, startupError, messageLoadError, retryWorkspace, retryActiveConversation, messages, searchBusy, search, visibleMessages, formatDate, formatTime, getId, user, retryMessage, reactToMessage, setReplyTarget, togglePin, editMessage, deleteMessage, activeChannel, typingUsers, showJumpLatest, jumpToLatest }) {
+export default function MessageList({ messageAreaRef, setShowJumpLatest, loadOlderMessages, firstUnreadMessage, jumpToUnread, nextCursor, loadingOlder, busy, startupMessage, startupError, messageLoadError, retryWorkspace, retryActiveConversation, messages, searchBusy, search, visibleMessages, formatDate, formatTime, getId, user, workspaceId, retryMessage, reactToMessage, setReplyTarget, togglePin, editMessage, deleteMessage, activeChannel, typingUsers, showJumpLatest, jumpToLatest }) {
   return (
 <div
             className="message-area"
@@ -84,13 +85,19 @@ export default function MessageList({ messageAreaRef, setShowJumpLatest, loadOld
                     <p>{message.deletedAt ? "This message was deleted." : message.body}</p>
                     {!message.deletedAt && message.attachments?.length > 0 && (
                       <div className="message-attachments">
-                        {message.attachments.map((file) => file.mimeType?.startsWith("image/") ? (
-                          <a key={file.publicId || file.url} href={file.url} target="_blank" rel="noreferrer">
-                            <img src={file.url} alt={file.name || "Shared image"} />
-                          </a>
-                        ) : (
-                          <a key={file.publicId || file.url} href={file.url} target="_blank" rel="noreferrer">{file.name || "Download attachment"}</a>
-                        ))}
+                        {message.attachments.map((file) => {
+                          if (file.deliveryType === "authenticated") {
+                            const pending = message.deliveryState === "pending" || message.deliveryState === "failed";
+                            const path = pending ? `/api/uploads/${getId(file)}/content` :
+                              `/api/messages/${getId(message)}/attachments/${getId(file)}`;
+                            return <ProtectedAttachment key={`${getId(user)}:${workspaceId}:${path}`} file={file} path={path} workspaceId={workspaceId} pending={pending} />;
+                          }
+                          const url = legacyAttachmentUrl(file.url);
+                          if (!url) return <span key={getId(file) || file.name}>{file.name || "Attachment unavailable"}</span>;
+                          return <a key={file.publicId || url} href={url} target="_blank" rel="noreferrer">
+                            {file.mimeType?.startsWith("image/") ? <img src={url} alt={file.name || "Shared image"} /> : file.name || "Download attachment"}
+                          </a>;
+                        })}
                       </div>
                     )}
                     {message.editedAt && <small className="message-edited">edited</small>}

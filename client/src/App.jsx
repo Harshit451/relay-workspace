@@ -72,6 +72,7 @@ function App() {
   const [messages, setMessages] = useState([]);
   const [people, setPeople] = useState([]);
   const [notifications, setNotifications] = useState([]);
+  const notificationRequest = useRef(null);
   const [unreadCounts, setUnreadCounts] = useState({});
   const [activeChannelId, setActiveChannelId] = useState("");
   const [draft, setDraft] = useState("");
@@ -185,6 +186,23 @@ function App() {
       return selected;
     } catch (error) {
       if (stillCurrent()) setStartupError(error.message || "Could not load your workspaces.");
+    }
+  };
+
+  const refreshNotifications = async (view = workspaceSession.current) => {
+    const pending = { live: [] };
+    notificationRequest.current = pending;
+    const current = () => notificationRequest.current === pending && workspaceSession.isSameAccount(view);
+    try {
+      const data = await request("/api/notifications", { workspaceId: null, timeoutMs: 70000 });
+      if (!current()) return;
+      const list = data.notifications || [];
+      const ids = new Set(list.map(getId));
+      setNotifications([...pending.live.filter((entry) => !ids.has(getId(entry))), ...list].slice(0, 20));
+    } catch (error) {
+      if (current()) setNotice(error.message);
+    } finally {
+      if (notificationRequest.current === pending) notificationRequest.current = null;
     }
   };
 
@@ -313,6 +331,8 @@ function App() {
       setSocketStatus("reconnecting");
       if (isWorkspaceSelectionError(error)) {
         setStartupError(error.message);
+        setNotifications((current) => current.filter((item) => String(item.workspaceId) !== view.workspaceId));
+        void refreshNotifications(view);
         void refreshWorkspaceList(user, view);
       }
     };
@@ -349,6 +369,8 @@ function App() {
       setChannels((current) => current.map((item) => getId(item) === getId(conversation) ? conversation : item));
     };
     const onConversationRemoved = ({ conversationId }) => {
+      setNotifications((current) => current.filter((item) => String(item.conversationId) !== conversationId));
+      void refreshNotifications(view);
       if (!knownConversationIds.current.delete(conversationId)) return;
       setChannels((current) => current.filter((item) => getId(item) !== conversationId));
       if (activeConversationIdRef.current === conversationId) {
@@ -358,6 +380,10 @@ function App() {
       }
     };
     const onNotification = (notification) => {
+      const pending = notificationRequest.current;
+      if (pending && !pending.live.some((item) => getId(item) === getId(notification))) {
+        pending.live = [notification, ...pending.live].slice(0, 20);
+      }
       setNotifications((current) => current.some((item) => getId(item) === getId(notification))
         ? current
         : [notification, ...current].slice(0, 20));
@@ -422,14 +448,7 @@ function App() {
         setStartupMessage("");
       }
     });
-    request("/api/notifications", { workspaceId: null, timeoutMs: 70000 })
-      .then((data) => {
-        if (workspaceSession.isSameAccount(view)) setNotifications((current) => [
-          ...current.filter((entry) => !(data.notifications || []).some((item) => getId(item) === getId(entry))),
-          ...(data.notifications || []),
-        ].slice(0, 20));
-      })
-      .catch((error) => { if (workspaceSession.isSameAccount(view)) setNotice(error.message); });
+    void refreshNotifications(view);
     return () => window.clearTimeout(wakeTimer);
   }, [user?.id]);
 
@@ -795,6 +814,7 @@ function App() {
     setWorkspaces([]);
     setActiveWorkspaceId("");
     setNotifications([]);
+    notificationRequest.current = null;
     setUnreadCounts({});
     setActiveChannelId("");
     setDraft("");
@@ -856,7 +876,11 @@ function App() {
             className="icon-button"
             aria-label="Notifications"
             type="button"
-            onClick={() => setPanel("notifications")}
+            onClick={() => {
+              setNotifications([]);
+              setPanel("notifications");
+              void refreshNotifications();
+            }}
           >
             <Bell size={18} />
             {unreadCount > 0 && <span className="notification-dot" />}
@@ -916,7 +940,7 @@ function App() {
               <button type="button" onClick={retryWorkspace}>Retry</button>
             </div>
           )}
-          <MessageList messageAreaRef={messageAreaRef} setShowJumpLatest={setShowJumpLatest} loadOlderMessages={loadOlderMessages} firstUnreadMessage={firstUnreadMessage} jumpToUnread={jumpToUnread} nextCursor={nextCursor} loadingOlder={loadingOlder} busy={busy} startupMessage={startupMessage} startupError={startupError} messageLoadError={messageLoadError} retryWorkspace={retryWorkspace} retryActiveConversation={retryActiveConversation} messages={messages} searchBusy={searchBusy} search={search} visibleMessages={visibleMessages} formatDate={formatDate} formatTime={formatTime} getId={getId} user={user} retryMessage={retryMessage} reactToMessage={reactToMessage} setReplyTarget={setReplyTarget} togglePin={togglePin} editMessage={editMessage} deleteMessage={deleteMessage} activeChannel={activeChannel} typingUsers={typingUsers} showJumpLatest={showJumpLatest} jumpToLatest={jumpToLatest} />
+          <MessageList workspaceId={activeWorkspaceId} messageAreaRef={messageAreaRef} setShowJumpLatest={setShowJumpLatest} loadOlderMessages={loadOlderMessages} firstUnreadMessage={firstUnreadMessage} jumpToUnread={jumpToUnread} nextCursor={nextCursor} loadingOlder={loadingOlder} busy={busy} startupMessage={startupMessage} startupError={startupError} messageLoadError={messageLoadError} retryWorkspace={retryWorkspace} retryActiveConversation={retryActiveConversation} messages={messages} searchBusy={searchBusy} search={search} visibleMessages={visibleMessages} formatDate={formatDate} formatTime={formatTime} getId={getId} user={user} retryMessage={retryMessage} reactToMessage={reactToMessage} setReplyTarget={setReplyTarget} togglePin={togglePin} editMessage={editMessage} deleteMessage={deleteMessage} activeChannel={activeChannel} typingUsers={typingUsers} showJumpLatest={showJumpLatest} jumpToLatest={jumpToLatest} />
           <MessageComposer replyTarget={replyTarget} setReplyTarget={setReplyTarget} pendingUploads={pendingUploads} removePendingUpload={removePendingUpload} uploadInput={uploadInput} uploading={uploading} uploadAttachment={uploadAttachment} draft={draft} setDraft={setDraft} notifyTyping={notifyTyping} activeChannel={activeChannel} conversationLabel={conversationLabel} sendMessage={sendMessage} socketStatus={socketStatus} />
         </main>
         <aside className="activity-panel">
@@ -1109,14 +1133,12 @@ function App() {
               className="secondary-button"
               type="button"
               onClick={async () => {
-                await request("/api/notifications/read-all", {
-                  workspaceId: null,
-                  method: "PATCH",
-                });
-                if (!workspaceSession.isSameAccount(renderedView)) return;
-                setNotifications((current) =>
-                  current.map((item) => ({ ...item, read: true })),
-                );
+                try {
+                  await request("/api/notifications/read-all", { workspaceId: null, method: "PATCH" });
+                  if (workspaceSession.isSameAccount(renderedView)) void refreshNotifications(renderedView);
+                } catch (error) {
+                  if (workspaceSession.isSameAccount(renderedView)) setNotice(error.message);
+                }
               }}
             >
               Mark all as read

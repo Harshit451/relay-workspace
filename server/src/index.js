@@ -19,6 +19,7 @@ import { handleError } from './middleware/errorHandler.js';
 import { createConversationAccess } from './middleware/conversationAccess.js';
 import { createMessageController } from './controllers/messageController.js';
 import { uploadFile } from './middleware/uploadMiddleware.js';
+import { createProtectedAssetStore } from './utils/attachmentStorage.js';
 
 const app = express();
 const server = createServer(app);
@@ -46,6 +47,7 @@ app.use(cors(corsOptions));
 app.use(express.json({ limit: '1mb' }));
 const io = new Server(server, { cors: corsOptions });
 configureCloudinary();
+const assetStore = createProtectedAssetStore(cloudinary);
 const colors = ['#79b8a2', '#e8a15b', '#7f9cf5', '#d77bb2', '#6a9fe8', '#c1a46f'];
 const room = (id) => 'conversation:' + String(id);
 const userRoom = (id) => 'user:' + String(id);
@@ -77,7 +79,7 @@ const auth = createAuthMiddleware(authenticateAccount);
 const resolveWorkspace = createWorkspaceResolver(Workspace);
 const requireWorkspace = createWorkspaceMiddleware(resolveWorkspace);
 
-app.use(createApiRouter({ express, mongoose, bcrypt, jwt, secret, User, Workspace, Conversation, Message, Notification, Invite, Upload, asUser, asMessage, text, email, initials, colors, auth, resolveWorkspace, requireWorkspace, safeAsync, canAccess, createMessage, audience, cloudinary, uploadFile }));
+app.use(createApiRouter({ express, mongoose, bcrypt, jwt, secret, User, Workspace, Conversation, Message, Notification, Invite, Upload, asUser, asMessage, text, email, initials, colors, auth, resolveWorkspace, requireWorkspace, safeAsync, canAccess, createMessage, audience, cloudinary, assetStore, uploadFile }));
 
 app.use(handleError);
 

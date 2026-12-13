@@ -1,3 +1,5 @@
+import { attachmentDeliveryOptions } from '../utils/attachmentStorage.js';
+
 export function registerRoutes(router, dependencies) {
   const { mongoose, Message, auth, requireWorkspace, canAccess, createMessage, asMessage, audience, cloudinary, text } = dependencies;
   router.post('/api/channels/:channelId/messages', auth, requireWorkspace, async (req, res) => {
@@ -37,7 +39,8 @@ export function registerRoutes(router, dependencies) {
       message.body = '';
       message.deletedAt = new Date();
       await message.save();
-      await Promise.all((message.attachments || []).map((file) => cloudinary.uploader.destroy(file.publicId, { resource_type: file.resourceType || 'image' }).catch(() => null)));
+      await Promise.all((message.attachments || []).filter(({ publicId }) => publicId)
+        .map((file) => cloudinary.uploader.destroy(file.publicId, attachmentDeliveryOptions(file)).catch(() => null)));
       const value = asMessage(message);
       await audience.conversation(conversation, 'message:updated', value, { actorId: req.user._id });
       return res.json({ message: value });

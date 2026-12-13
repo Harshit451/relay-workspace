@@ -246,7 +246,14 @@ test('inbox and mark-all check fresh group and workspace access while retaining 
   ]);
   const before = (await inbox(f.peer)).body.notifications;
   assert.deepEqual(before.filter(({ messageId }) => messageId).map(({ messageId }) => messageId), ids.slice().reverse());
-  assert.ok(before.some((notice) => id(notice) === id(historical) && notice.body === 'Original historical excerpt'));
+  const redacted = before.find((notice) => id(notice) === id(historical));
+  assert.equal(redacted.title, 'Historical notification');
+  assert.equal(redacted.body, 'Historical notification details are unavailable.');
+  assert.equal(redacted.createdAt, historical.createdAt.toISOString());
+  assert.equal(redacted.updatedAt, historical.updatedAt.toISOString());
+  assert.equal(redacted.read, historical.read);
+  assert.equal((await app.Notification.findById(historical._id)).title, 'Historical notice');
+  assert.equal((await app.Notification.findById(historical._id)).body, 'Original historical excerpt');
   assert.ok(!before.some((notice) => id(notice) === id(forged)));
 
   await app.Conversation.updateOne({ _id: f.group._id }, { $pull: { memberIds: f.peer._id } });

@@ -53,12 +53,35 @@ export function attachmentDeliveryOptions(asset) {
   return { resource_type: asset.resourceType || 'image', type: asset.deliveryType || 'upload' };
 }
 
-export async function streamProtectedAttachment(assetStore, asset, req, res) {
+export function createAttachmentStreams() {
+  const active = new Map();
+  const key = (workspace, userId) => [workspace._id, userId, workspace.accessId || ''].join(':');
+  return {
+    async run(workspace, userId, work) {
+      const id = key(workspace, userId);
+      const streams = active.get(id) || new Set();
+      active.set(id, streams);
+      const controller = new AbortController();
+      streams.add(controller);
+      try { return await work(controller.signal); }
+      finally {
+        streams.delete(controller);
+        if (!streams.size) active.delete(id);
+      }
+    },
+    revoke(workspace, userId) {
+      for (const controller of active.get(key(workspace, userId)) || []) controller.abort();
+    },
+  };
+}
+
+export async function streamProtectedAttachment(assetStore, asset, req, res, revocation) {
   const abort = new AbortController();
   const close = () => { if (!res.writableFinished) abort.abort(); };
   res.once('close', close);
   try {
-    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(60000)]);
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(60000), ...(revocation ? [revocation] : [])]);
+    signal.throwIfAborted();
     const upstream = await assetStore.open(asset, signal);
     const length = upstream.headers.get('content-length');
     if (upstream.status !== 200 || !upstream.body || (length !== null && Number(length) > maxUploadBytes)) {

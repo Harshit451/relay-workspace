@@ -1,10 +1,10 @@
-import { findOrCreateDirectConversation, grantWorkspaceMembership, lockWorkspace, membershipTransaction, retiredCodeHash, rosterMember, unusedInviteCode } from '../utils/workspaceMembership.js';
+import { findOrCreateDirectConversation, grantWorkspaceMembership, lockWorkspace, membershipTransaction, retiredCodeHash, rosterMember, unusedInviteCode, workspaceMutation } from '../utils/workspaceMembership.js';
 import { createNotificationAccess } from '../utils/notificationAccess.js';
 
 export function registerRoutes(router, dependencies) {
   const { mongoose, User, Workspace, Conversation, Notification, Invite, auth, requireWorkspace, safeAsync, email, asUser, audience } = dependencies;
   const models = { User, Workspace, Conversation };
-  const notifications = createNotificationAccess({ Notification, Workspace, Conversation });
+  const notifications = createNotificationAccess(dependencies);
   const publicFields = '-inviteCode -inviteCodeDisabled';
   const populatedWorkspace = (id) => Workspace.findById(id).select(publicFields).populate('members.userId', 'name email initials avatarColor avatarUrl status presence lastSeenAt').lean();
   const emitWorkspaceUpdated = async (workspace) => {
@@ -40,9 +40,7 @@ export function registerRoutes(router, dependencies) {
   router.patch('/api/workspaces/current/invite-code', auth, requireWorkspace, safeAsync(async (req, res) => {
     const action = req.body.action;
     if (!['rotate', 'revoke', 'enable'].includes(action)) return res.status(400).json({ message: 'Choose a valid invite code action.' });
-    const result = await membershipTransaction(mongoose, async (session) => {
-      const workspace = await lockWorkspace(Workspace, { _id: req.workspace._id, ...rosterMember(req.user._id, 'owner') }, session);
-      if (!workspace) return null;
+    const result = await workspaceMutation(dependencies, req.workspace, req.user._id, async (session, workspace) => {
       const enabled = codeState(workspace).inviteCodeEnabled;
       if ((action === 'enable' && enabled) || (action === 'rotate' && !enabled)) return { conflict: true };
       if (action === 'revoke' && workspace.inviteCodeDisabled) {
@@ -54,8 +52,7 @@ export function registerRoutes(router, dependencies) {
       if (workspace.inviteCode) update.$addToSet = { retiredInviteCodeHashes: retiredCodeHash(workspace.inviteCode) };
       await Workspace.updateOne({ _id: workspace._id }, update, { session });
       return { ...codeState({ inviteCode, inviteCodeDisabled }), canManageInviteCode: true };
-    });
-    if (!result) return res.status(403).json({ message: 'Only a current workspace owner can manage its invite code.' });
+    }, 'owner');
     if (result.conflict) return res.status(409).json({ message: 'The invite code state changed. Refresh and try again.' });
     return res.json({ invitation: result });
   }));
@@ -67,9 +64,7 @@ export function registerRoutes(router, dependencies) {
     const inviteEmail = email(req.body.email);
     if (!/^\S+@\S+\.\S+$/.test(inviteEmail)) return res.status(400).json({ message: 'Enter a valid email address.' });
     if (inviteEmail === req.user.email) return res.status(400).json({ message: 'You are already in this workspace.' });
-    const result = await membershipTransaction(mongoose, async (session) => {
-      const workspace = await lockWorkspace(Workspace, { _id: req.workspace._id, ...rosterMember(req.user._id) }, session);
-      if (!workspace) return { forbidden: true };
+    const result = await workspaceMutation(dependencies, req.workspace, req.user._id, async (session, workspace) => {
       const target = await User.findOne({ email: inviteEmail }).session(session);
       const pending = { email: inviteEmail, workspaceId: workspace._id, acceptedAt: null, revokedAt: null };
       if (!target) {
@@ -85,7 +80,6 @@ export function registerRoutes(router, dependencies) {
       const accepted = await Invite.updateMany(pending, { $set: { acceptedAt: new Date() } }, { session });
       return { workspace, target, dm, changed: changed || created || Boolean(accepted.modifiedCount) };
     });
-    if (result.forbidden) return res.status(403).json({ code: 'WORKSPACE_FORBIDDEN', message: 'That workspace is not available to you.' });
     if (result.pending) return res.status(201).json({ message: 'Invitation sent — they can accept it in their Workspace menu', status: 'pending' });
     if (!result.changed) return res.status(409).json({ message: 'They are already in this workspace.' });
     const { dm, target, workspace } = result;

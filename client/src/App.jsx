@@ -73,6 +73,7 @@ function App() {
   const [people, setPeople] = useState([]);
   const [notifications, setNotifications] = useState([]);
   const notificationRequest = useRef(null);
+  const revokedWorkspaces = useRef(new Set());
   const [unreadCounts, setUnreadCounts] = useState({});
   const [activeChannelId, setActiveChannelId] = useState("");
   const [draft, setDraft] = useState("");
@@ -139,6 +140,7 @@ function App() {
   }, [channels, activeChannelId]);
 
   const setAccount = (account) => {
+    revokedWorkspaces.current.clear();
     workspaceSession.start(account?.id);
     setUser(account);
   };
@@ -171,6 +173,8 @@ function App() {
     setStartupError("");
   };
 
+  const protectedViewIsCurrent = (view) => workspaceSession.isCurrent(view) && !revokedWorkspaces.current.has(view.workspaceId);
+
   const refreshWorkspaceList = async (account, view = workspaceSession.current) => {
     const sequence = ++workspaceListRequest.current;
     const stillCurrent = () => workspaceSession.isCurrent(view) && sequence === workspaceListRequest.current;
@@ -178,6 +182,7 @@ function App() {
       const data = await request("/api/workspaces", { workspaceId: null, timeoutMs: 70000 });
       if (!stillCurrent()) return;
       const available = data.workspaces || [];
+      for (const workspace of available) revokedWorkspaces.current.delete(getId(workspace));
       setWorkspaces(available);
       const saved = view.workspaceId || localStorage.getItem(`relay_active_workspace_${account.id}`);
       const selected = selectAvailableWorkspace(available, saved, account.workspaceId);
@@ -198,7 +203,8 @@ function App() {
       if (!current()) return;
       const list = data.notifications || [];
       const ids = new Set(list.map(getId));
-      setNotifications([...pending.live.filter((entry) => !ids.has(getId(entry))), ...list].slice(0, 20));
+      setNotifications([...pending.live.filter((entry) => !ids.has(getId(entry))), ...list]
+        .filter((entry) => !entry.workspaceId || !revokedWorkspaces.current.has(String(entry.workspaceId))).slice(0, 20));
     } catch (error) {
       if (current()) setNotice(error.message);
     } finally {
@@ -210,7 +216,7 @@ function App() {
     const view = workspaceSession.current;
     if (!view.workspaceId) return;
     const sequence = ++workspaceLoadRequest.current;
-    const stillCurrent = () => workspaceSession.isCurrent(view) && sequence === workspaceLoadRequest.current;
+    const stillCurrent = () => protectedViewIsCurrent(view) && sequence === workspaceLoadRequest.current;
     const options = { workspaceId: view.workspaceId, timeoutMs: 70000 };
     setBusy(true);
     setStartupError("");
@@ -353,20 +359,67 @@ function App() {
       knownConversationIds.current.add(getId(conversation));
       setChannels((current) => current.some((item) => getId(item) === getId(conversation)) ? current : [conversation, ...current]);
     };
-    const onWorkspaceUpdated = ({ workspace }) => {
+    const onWorkspaceUpdated = ({ workspace, membershipChange }) => {
       if (!workspace) return;
+      if (revokedWorkspaces.current.has(getId(workspace))) {
+        void refreshWorkspaceList(user, view);
+        return;
+      }
       setWorkspaces((current) => current.some((item) => String(item._id) === String(workspace._id))
         ? current.map((item) => String(item._id) === String(workspace._id) ? workspace : item)
         : [...current, workspace].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)));
       if (String(workspace._id) === view.workspaceId) {
         setPeople((workspace.members || []).map((member) => member.userId).filter(Boolean).map((person) => ({ ...person, id: getId(person) })));
-      } else {
+        if (membershipChange === "removed") void loadWorkspace();
+      } else if (membershipChange !== "removed") {
         setNotice(`You were added to ${workspace.name}. Switch to it from the workspace menu.`);
       }
     };
     const onConversationUpdated = (conversation) => {
       if (String(conversation.workspaceId) !== view.workspaceId) return;
       setChannels((current) => current.map((item) => getId(item) === getId(conversation) ? conversation : item));
+    };
+    const onWorkspaceRemoved = async ({ workspaceId }) => {
+      const lock = revokedWorkspaces.current;
+      lock.add(workspaceId);
+      workspaceListRequest.current++;
+      try {
+        const { workspaces: allowed = [] } = await request("/api/workspaces", { workspaceId: null, cache: "no-store", timeoutMs: 70000 });
+        if (!workspaceSession.isSameAccount(view)) return;
+        if (allowed.some((workspace) => getId(workspace) === workspaceId)) {
+          lock.delete(workspaceId);
+          if (workspaceSession.isCurrent(view) && view.workspaceId === workspaceId) client.disconnect().connect();
+          return;
+        }
+        workspaceListRequest.current++;
+        const active = workspaceSession.current;
+        const key = `relay_active_workspace_${active.account.id}`;
+        if (localStorage.getItem(key) === workspaceId) localStorage.removeItem(key);
+        setWorkspaces(allowed);
+        setNotifications((current) => current.filter((item) => String(item.workspaceId) !== workspaceId));
+        if (active.workspaceId === workspaceId) {
+          window.clearTimeout(typingTimer.current);
+          setDraft("");
+          setPanel(null);
+          selectWorkspace(selectAvailableWorkspace(allowed, "", user.workspaceId));
+          if (!allowed.length) setStartupError("Join a workspace from the Workspaces menu.");
+        }
+        void refreshNotifications(active);
+        setNotice("Your workspace membership ended. See Notifications for any decision notice.");
+      } catch (error) {
+        if (workspaceSession.isSameAccount(view)) {
+          const active = workspaceSession.current;
+          setWorkspaces((current) => current.filter((item) => getId(item) !== workspaceId));
+          setNotifications((current) => current.filter((item) => String(item.workspaceId) !== workspaceId));
+          if (active.workspaceId === workspaceId) {
+            window.clearTimeout(typingTimer.current);
+            setDraft("");
+            setPanel(null);
+            selectWorkspace(null);
+          }
+          setNotice(error.message || "Workspace access could not be refreshed.");
+        }
+      }
     };
     const onConversationRemoved = ({ conversationId }) => {
       setNotifications((current) => current.filter((item) => String(item.conversationId) !== conversationId));
@@ -380,6 +433,7 @@ function App() {
       }
     };
     const onNotification = (notification) => {
+      if (notification.workspaceId && revokedWorkspaces.current.has(String(notification.workspaceId))) return;
       const pending = notificationRequest.current;
       if (pending && !pending.live.some((item) => getId(item) === getId(notification))) {
         pending.live = [notification, ...pending.live].slice(0, 20);
@@ -396,6 +450,7 @@ function App() {
       "conversation:available": onConversationAvailable,
       "conversation:new": onConversationNew,
       "workspace:updated": onWorkspaceUpdated,
+      "workspace:membership-removed": onWorkspaceRemoved,
       "conversation:updated": onConversationUpdated,
       "conversation:removed": onConversationRemoved,
       "notification:new": onNotification,
@@ -419,7 +474,7 @@ function App() {
       return undefined;
     }
     let alive = true;
-    const current = () => alive && workspaceSession.isCurrent(view);
+    const current = () => alive && protectedViewIsCurrent(view);
     setSearchBusy(true);
     const timer = window.setTimeout(() => {
       request(`/api/search/messages?q=${encodeURIComponent(term)}`, { workspaceId: view.workspaceId })
@@ -460,7 +515,7 @@ function App() {
     if (!user || !activeWorkspaceId || !activeChannelId) return undefined;
     const view = workspaceSession.current;
     let alive = true;
-    const current = () => alive && workspaceSession.isCurrent(view) && activeConversationIdRef.current === activeChannelId;
+    const current = () => alive && protectedViewIsCurrent(view) && activeConversationIdRef.current === activeChannelId;
     setShowJumpLatest(false);
     setMessageLoadError("");
     setBusy(true);
@@ -526,7 +581,7 @@ function App() {
   useEffect(() => {
     const view = workspaceSession.current;
     if (!socket?.connected || !user || socketView.current?.view !== view) return undefined;
-    const acceptsEvent = () => workspaceSession.isCurrent(view) && socketView.current?.client === socket;
+    const acceptsEvent = () => protectedViewIsCurrent(view) && socketView.current?.client === socket;
     const conversationIds = channels.map(getId).filter(Boolean);
     conversationIds.forEach((conversationId) => socket.emit("conversation:join", { conversationId }));
     const onMessage = (message) => {
@@ -570,7 +625,7 @@ function App() {
     if (!nextCursor || !activeChannel || loadingOlder) return;
     const view = workspaceSession.current;
     const conversationId = getId(activeChannel);
-    const current = () => workspaceSession.isCurrent(view) && activeConversationIdRef.current === conversationId;
+    const current = () => protectedViewIsCurrent(view) && activeConversationIdRef.current === conversationId;
     setLoadingOlder(true);
     const scrollArea = messageAreaRef.current;
     const previousHeight = scrollArea?.scrollHeight || 0;
@@ -595,7 +650,7 @@ function App() {
     const conversationId = activeChannelId;
     const view = workspaceSession.current;
     if (!conversationId || !view.workspaceId) return;
-    const current = () => workspaceSession.isCurrent(view) && activeConversationIdRef.current === conversationId;
+    const current = () => protectedViewIsCurrent(view) && activeConversationIdRef.current === conversationId;
     setMessageLoadError("");
     setBusy(true);
     setStartupMessage("Reconnecting to your conversation…");
@@ -619,12 +674,13 @@ function App() {
   };
 
   const deliverMessage = async (payload, pendingId, view) => {
-    const current = () => workspaceSession.isCurrent(view) && activeConversationIdRef.current === payload.conversationId;
+    const current = () => protectedViewIsCurrent(view) && activeConversationIdRef.current === payload.conversationId;
     const usableSocket = socket?.connected && socketView.current?.view === view && socketView.current?.client === socket;
     try {
       const message = await sendWorkspaceMessage({
         payload, workspaceId: view.workspaceId, request,
         isSameAccount: () => workspaceSession.isSameAccount(view),
+        canRetry: () => !revokedWorkspaces.current.has(view.workspaceId),
         sendOverSocket: usableSocket ? (body) => new Promise((resolve, reject) => {
           socket.timeout(8000).emit("message:send", body, (error, response) => {
             if (error) reject(error);
@@ -675,7 +731,7 @@ function App() {
     if (delivered && workspaceSession.isSameAccount(view)) {
       setPendingUploads((uploads) => uploads.filter((upload) => !payload.attachments.includes(upload._id)));
     }
-    if (workspaceSession.isCurrent(view) && activeConversationIdRef.current === payload.conversationId) {
+    if (protectedViewIsCurrent(view) && activeConversationIdRef.current === payload.conversationId) {
       if (delivered) setReplyTarget(null);
       else setDraft((draft) => draft || body);
     }

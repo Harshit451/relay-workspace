@@ -1,19 +1,22 @@
 const idsOf = (values) => values.map(String);
 
 export function createSocketAudience({ io, Workspace, Conversation, room, userRoom, workspaceRoom }) {
-  const workspaceMembers = async (workspaceId) => {
-    const workspace = await Workspace.findById(workspaceId).select('members.userId').lean();
-    return new Set((workspace?.members || []).map(({ userId }) => String(userId)));
+  const workspaceRoster = async (workspaceId) => {
+    const workspace = await Workspace.findById(workspaceId).select('members').lean();
+    return workspace?.members || [];
   };
+  const generations = (members) => new Map(members.map(({ userId, accessId }) => [String(userId), String(accessId || '')]));
 
   async function conversationMembers(conversation) {
-    const [workspace, current] = await Promise.all([
-      workspaceMembers(conversation.workspaceId),
+    const [roster, current] = await Promise.all([
+      workspaceRoster(conversation.workspaceId),
       Conversation.findOne({ _id: conversation._id, workspaceId: conversation.workspaceId }).select('type memberIds').lean(),
     ]);
-    if (!current) return { recipients: new Set(), personal: [] };
+    const access = generations(roster);
+    if (!current) return { recipients: new Set(), personal: [], access };
+    const workspace = new Set(access.keys());
     const personal = idsOf(current.memberIds || []).filter((id) => workspace.has(id));
-    return { recipients: current.type === 'channel' ? workspace : new Set(personal), personal };
+    return { recipients: current.type === 'channel' ? workspace : new Set(personal), personal, access };
   }
 
   async function withAudience(action) {
@@ -28,6 +31,7 @@ export function createSocketAudience({ io, Workspace, Conversation, room, userRo
     const sockets = (await io.in(rooms).fetchSockets()).filter((socket) =>
       recipients.has(String(socket.data.user?._id)) &&
       socket.id !== options.excludeSocketId &&
+      (!options.access || options.access.get(String(socket.data.user?._id)) === String(socket.data.workspaceAccessId || '')) &&
       (!options.workspaceId || String(socket.data.workspaceId) === String(options.workspaceId)),
     );
     if (options.joinRoom) await Promise.all(sockets.map((socket) => socket.join(options.joinRoom)));
@@ -38,7 +42,7 @@ export function createSocketAudience({ io, Workspace, Conversation, room, userRo
     conversationMembers,
     conversation(conversation, event, payload, { actorId, personal = false, onlyUserId, subscribe = false, excludeSocketId } = {}) {
       return withAudience(async () => {
-        const { recipients, personal: participants } = await conversationMembers(conversation);
+        const { recipients, personal: participants, access } = await conversationMembers(conversation);
         if (actorId && !recipients.has(String(actorId))) return;
         const conversationRoom = room(conversation._id);
         const rooms = onlyUserId ? [userRoom(onlyUserId)] : [conversationRoom];
@@ -52,6 +56,7 @@ export function createSocketAudience({ io, Workspace, Conversation, room, userRo
         }
         await deliver(rooms, recipients, event, payload, {
           workspaceId: conversation.workspaceId,
+          access,
           excludeSocketId,
           joinRoom: subscribe ? conversationRoom : null,
         });
@@ -59,10 +64,47 @@ export function createSocketAudience({ io, Workspace, Conversation, room, userRo
     },
     workspace(workspaceId, event, payload, { accountWide = false, subjectId } = {}) {
       return withAudience(async () => {
-        const recipients = await workspaceMembers(workspaceId);
+        const access = generations(await workspaceRoster(workspaceId));
+        const recipients = new Set(access.keys());
         if (subjectId && !recipients.has(String(subjectId))) return;
         const rooms = accountWide ? [...recipients].map(userRoom) : [workspaceRoom(workspaceId)];
-        await deliver(rooms, recipients, event, payload, { workspaceId: accountWide ? null : workspaceId });
+        await deliver(rooms, recipients, event, payload, { workspaceId: accountWide ? null : workspaceId, access: accountWide ? null : access });
+      });
+    },
+    lifecycleNotifications(notifications, workspaceId) {
+      return withAudience(async () => {
+        const owners = notifications.some((notice) => notice.sourceType === 'workspace-owner')
+          ? new Set((await workspaceRoster(workspaceId)).filter(({ role }) => role === 'owner').map(({ userId }) => String(userId)))
+          : new Set();
+        for (const notice of notifications) {
+          const id = String(notice.userId);
+          if (notice.sourceType !== 'account' && !(notice.sourceType === 'workspace-owner' && owners.has(id))) continue;
+          await deliver([userRoom(id)], new Set([id]), 'notification:new', notice);
+        }
+      });
+    },
+    removeWorkspaceAccess(workspaceId, userId, accessId) {
+      return withAudience(async () => {
+        const id = String(userId);
+        const sockets = (await io.in(userRoom(id)).fetchSockets()).filter((socket) => String(socket.data.user?._id) === id);
+        if (!sockets.length) return;
+        const affected = sockets.filter((socket) => String(socket.data.workspaceId) !== String(workspaceId) ||
+          String(socket.data.workspaceAccessId || '') === String(accessId || ''));
+        const prefix = room('');
+        const candidateIds = [...new Set(affected.flatMap((socket) => [...socket.rooms]
+          .filter((name) => name.startsWith(prefix)).map((name) => name.slice(prefix.length))
+          .filter((value) => /^[a-f0-9]{24}$/i.test(value))))];
+        const conversations = candidateIds.length
+          ? await Conversation.find({ workspaceId, _id: { $in: candidateIds } }).select('_id').lean() : [];
+        const conversationRooms = new Set(conversations.map((conversation) => room(conversation._id)));
+        for (const socket of affected) {
+          await Promise.all([...socket.rooms].filter((name) => name === workspaceRoom(workspaceId) || conversationRooms.has(name))
+            .map((name) => socket.leave(name)));
+        }
+        // A later reauthorization keeps new sessions and the current client selection intact.
+        if (!(await workspaceRoster(workspaceId)).some((member) => String(member.userId) === id)) {
+          io.to(sockets.map((socket) => socket.id)).emit('workspace:membership-removed', { workspaceId: String(workspaceId) });
+        }
       });
     },
     notifications(conversation, messageId, notifications, authorId) {

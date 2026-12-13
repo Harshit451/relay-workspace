@@ -7,8 +7,8 @@ export const visibleConversationFilter = (workspaceId, userId) => ({
   workspaceId, ...visibleConversationAudience(userId),
 });
 
-export const createConversationAccess = ({ mongoose, Conversation }) => async (id, userId, workspaceId) => {
+export const createConversationAccess = ({ mongoose, Conversation }) => async (id, userId, workspaceId, session = null) => {
   if (!mongoose.isValidObjectId(id)) return null;
   if (!workspaceId || !mongoose.isValidObjectId(workspaceId)) return null;
-  return Conversation.findOne({ _id: id, ...visibleConversationFilter(workspaceId, userId) });
+  return Conversation.findOne({ _id: id, ...visibleConversationFilter(workspaceId, userId) }).session(session);
 };

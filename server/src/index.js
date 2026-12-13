@@ -6,7 +6,7 @@ import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import { createServer } from 'node:http';
 import { Server } from 'socket.io';
-import { Conversation, Invite, Message, Notification, Upload, User, Workspace } from './models/index.js';
+import { Conversation, Invite, MembershipDecision, Message, Notification, Upload, User, Workspace } from './models/index.js';
 import { connectDatabase } from './config/db.js';
 import { configureCloudinary, cloudinary } from './config/cloudinary.js';
 import { createApiRouter } from './routes/apiRoutes.js';
@@ -73,21 +73,21 @@ const text = (value, label, max) => {
 };
 const safeAsync = (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
 const canAccess = createConversationAccess({ mongoose, Conversation });
-const createMessage = createMessageController({ mongoose, Message, Upload, User, Notification, audience });
+const createMessage = createMessageController({ mongoose, Workspace, Message, Upload, User, Notification, audience, canAccess });
 const authenticateAccount = createAccountAuthenticator({ jwt, secret, User });
 const auth = createAuthMiddleware(authenticateAccount);
 const resolveWorkspace = createWorkspaceResolver(Workspace);
 const requireWorkspace = createWorkspaceMiddleware(resolveWorkspace);
 
-app.use(createApiRouter({ express, mongoose, bcrypt, jwt, secret, User, Workspace, Conversation, Message, Notification, Invite, Upload, asUser, asMessage, text, email, initials, colors, auth, resolveWorkspace, requireWorkspace, safeAsync, canAccess, createMessage, audience, cloudinary, assetStore, uploadFile }));
+app.use(createApiRouter({ express, mongoose, bcrypt, jwt, secret, User, Workspace, Conversation, Message, Notification, Invite, Upload, MembershipDecision, asUser, asMessage, text, email, initials, colors, auth, resolveWorkspace, requireWorkspace, safeAsync, canAccess, createMessage, audience, cloudinary, assetStore, uploadFile }));
 
 app.use(handleError);
 
-registerSocketHandlers({ io, authenticateAccount, resolveWorkspace, User, asUser, userRoom, room, workspaceRoom, audience, canAccess, createMessage, asMessage, mongoose, Message });
+registerSocketHandlers({ io, authenticateAccount, resolveWorkspace, User, Workspace, asUser, userRoom, room, workspaceRoom, audience, canAccess, createMessage, asMessage, mongoose, Message });
 
 const start = async () => {
   await connectDatabase({ uri, dbName });
-  await Promise.all([User.init(), Workspace.init(), Conversation.init(), Invite.init()]);
+  await Promise.all([User.init(), Workspace.init(), Conversation.init(), Invite.init(), MembershipDecision.init()]);
   await initializeStartup({ User });
   server.listen(port, '0.0.0.0', () => console.log('API and Socket.IO listening on port ' + port));
 };

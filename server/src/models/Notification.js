@@ -7,7 +7,7 @@ const notificationSchema = new Schema({
   title: { type: String, maxlength: 120, default: 'Workspace update' },
   body: { type: String, maxlength: 500, default: '' },
   read: { type: Boolean, default: false },
-  sourceType: { type: String, enum: ['account', 'workspace', 'message', 'mention'] },
+  sourceType: { type: String, enum: ['account', 'workspace', 'workspace-owner', 'message', 'mention'] },
   workspaceId: { type: Schema.Types.ObjectId, ref: 'Workspace' },
   conversationId: { type: Schema.Types.ObjectId, ref: 'Conversation' },
   messageId: { type: Schema.Types.ObjectId, ref: 'Message' },

@@ -51,7 +51,7 @@ export function registerRoutes(router, dependencies) {
       }
       const hasPending = await Invite.exists({ email: user.email, acceptedAt: null, revokedAt: null, workspaceId: { $ne: null } });
       const pending = hasPending && await membershipTransaction(mongoose, async (session) => {
-        const pending = await pendingInvitation(models, user.email, session);
+        const pending = await pendingInvitation(models, user.email, session, user._id);
         if (!pending) return null;
         await grantWorkspaceMembership(models, pending.workspace, user._id, session);
         await markInvitationAccepted(Invite, pending.invitation, session);

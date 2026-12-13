@@ -17,10 +17,11 @@ export function createWorkspaceResolver(Workspace) {
 
     const id = explicit ? requestedId : String(user.workspaceId ?? '');
     const workspace = objectIdPattern.test(id)
-      ? await Workspace.findOne({ _id: id, 'members.userId': user._id }).select('_id name').lean()
+      ? await Workspace.findOne({ _id: id, 'members.userId': user._id })
+        .select({ _id: 1, name: 1, members: { $elemMatch: { userId: user._id } } }).lean()
       : null;
 
-    if (workspace) return workspace;
+    if (workspace) return { _id: workspace._id, name: workspace.name, accessId: workspace.members?.[0]?.accessId || null };
     if (explicit) {
       throw new WorkspaceAccessError('WORKSPACE_FORBIDDEN', 403, 'That workspace is not available to you.');
     }

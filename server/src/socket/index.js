@@ -1,6 +1,7 @@
 import { WorkspaceAccessError } from '../middleware/workspaceAuthorization.js';
+import { workspaceMutation } from '../utils/workspaceMembership.js';
 
-export function registerSocketHandlers({ io, authenticateAccount, resolveWorkspace, User, asUser, userRoom, room, workspaceRoom, audience, canAccess, createMessage, asMessage, mongoose, Message }) {
+export function registerSocketHandlers({ io, authenticateAccount, resolveWorkspace, User, Workspace, asUser, userRoom, room, workspaceRoom, audience, canAccess, createMessage, asMessage, mongoose, Message }) {
   io.use(async (socket, next) => {
     try {
       const user = await authenticateAccount(socket.handshake.auth?.token);
@@ -10,6 +11,7 @@ export function registerSocketHandlers({ io, authenticateAccount, resolveWorkspa
       const workspace = await resolveWorkspace(user, socket.handshake.auth?.workspaceId);
       socket.data.user = user;
       socket.data.workspaceId = workspace._id;
+      socket.data.workspaceAccessId = workspace.accessId;
       return next();
     } catch (error) {
       if (error instanceof WorkspaceAccessError) {
@@ -24,13 +26,17 @@ export function registerSocketHandlers({ io, authenticateAccount, resolveWorkspa
     const user = socket.data.user;
     const id = String(user._id);
     const activeWorkspaceId = socket.data.workspaceId;
+    const selection = { _id: activeWorkspaceId, accessId: socket.data.workspaceAccessId };
     socket.join(userRoom(id));
     socket.join(workspaceRoom(activeWorkspaceId));
 
     const withConversation = (handler) => async (payload, callback) => {
       const ack = typeof callback === 'function' ? callback : () => {};
       try {
-        await resolveWorkspace(user, String(activeWorkspaceId));
+        const current = await resolveWorkspace(user, String(activeWorkspaceId));
+        if (String(current.accessId || '') !== String(socket.data.workspaceAccessId || '')) {
+          throw new WorkspaceAccessError('WORKSPACE_FORBIDDEN', 403, 'This workspace session is no longer authorized.');
+        }
         const conversation = await canAccess(payload?.conversationId, user._id, activeWorkspaceId);
         if (!conversation) return ack({ ok: false, message: 'That conversation is not available.' });
         await handler(payload, conversation, ack);
@@ -44,21 +50,34 @@ export function registerSocketHandlers({ io, authenticateAccount, resolveWorkspa
     };
 
     socket.on('conversation:join', withConversation(async (_payload, conversation, ack) => {
-      await socket.join(room(conversation._id));
+      const targetRoom = room(conversation._id);
+      await socket.join(targetRoom);
+      try {
+        const current = await resolveWorkspace(user, String(activeWorkspaceId));
+        if (String(current.accessId || '') !== String(selection.accessId || '') ||
+            !await canAccess(conversation._id, user._id, activeWorkspaceId)) {
+          throw new WorkspaceAccessError('CONVERSATION_UNAVAILABLE', 404, 'That conversation is not available.');
+        }
+      } catch (error) {
+        await socket.leave(targetRoom);
+        throw error;
+      }
       return ack({ ok: true });
     }));
     socket.on('conversation:leave', (payload) => {
       if (typeof payload?.conversationId === 'string') socket.leave(room(payload.conversationId));
     });
-    socket.on('message:send', withConversation(async (payload, conversation, ack) => {
+    socket.on('message:send', async (payload, callback) => {
+      const ack = typeof callback === 'function' ? callback : () => {};
       try {
-        const message = asMessage(await createMessage(conversation, user, payload.body, payload.replyToId, payload.attachments, payload.clientMessageId));
-        await audience.conversation(conversation, 'message:new', message, { actorId: id, personal: true });
+        const result = await createMessage(selection, payload?.conversationId, user, payload?.body, payload?.replyToId, payload?.attachments, payload?.clientMessageId);
+        const message = asMessage(result.message);
+        await audience.conversation(result.conversation, 'message:new', message, { actorId: id, personal: true });
         return ack({ ok: true, message });
       } catch (error) {
-        return ack({ ok: false, message: error.message || 'Message could not be sent.' });
+        return ack({ ok: false, code: error.code, message: error.message || 'Message could not be sent.' });
       }
-    }));
+    });
     socket.on('message:typing', withConversation(async (payload, conversation) => {
       if (!socket.rooms.has(room(conversation._id))) return;
       await audience.conversation(conversation, 'user:typing', {
@@ -68,10 +87,15 @@ export function registerSocketHandlers({ io, authenticateAccount, resolveWorkspa
     socket.on('message:read', withConversation(async (payload, conversation) => {
       const messageIds = Array.isArray(payload.messageIds) ? payload.messageIds.slice(0, 100).filter(mongoose.isValidObjectId) : [];
       if (!messageIds.length) return;
-      const result = await Message.updateMany(
-        { _id: { $in: messageIds }, channelId: conversation._id, authorId: { $ne: user._id }, readBy: { $ne: user._id }, deletedAt: null },
-        { $addToSet: { readBy: user._id } },
-      );
+      const result = await workspaceMutation({ mongoose, Workspace }, selection, user._id, async (session) => {
+        if (!await canAccess(conversation._id, user._id, activeWorkspaceId, session)) {
+          throw new WorkspaceAccessError('CONVERSATION_UNAVAILABLE', 404, 'That conversation is not available.');
+        }
+        return Message.updateMany(
+          { _id: { $in: messageIds }, channelId: conversation._id, authorId: { $ne: user._id }, readBy: { $ne: user._id }, deletedAt: null },
+          { $addToSet: { readBy: user._id } }, { session },
+        );
+      });
       await audience.conversation(conversation, 'receipt:read', {
         conversationId: String(conversation._id), userId: id,
         messageIds: messageIds.map(String), readCount: result.modifiedCount, readAt: new Date(),

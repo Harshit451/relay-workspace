@@ -1,4 +1,5 @@
-import { findOrCreateDirectConversation, lockWorkspace, membershipTransaction } from '../utils/workspaceMembership.js';
+import { findOrCreateDirectConversation, rosterEntry, workspaceMutation } from '../utils/workspaceMembership.js';
+import { WorkspaceAccessError } from '../middleware/workspaceAuthorization.js';
 import { visibleConversationFilter } from '../middleware/conversationAccess.js';
 
 export function registerRoutes(router, dependencies) {
@@ -10,15 +11,20 @@ export function registerRoutes(router, dependencies) {
     try {
       const name = text(req.body.name, 'Channel name', 40).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '');
       if (!name) return res.status(400).json({ message: 'Choose a channel name with letters or numbers.' });
-      if (await Conversation.exists({ workspaceId: req.workspace._id, type: 'channel', name })) return res.status(409).json({ message: 'A channel with that name already exists.' });
-      const channel = await Conversation.create({
-        workspaceId: req.workspace._id, type: 'channel', name, description: String(req.body.description || 'A new space for the team').trim().slice(0, 120),
-        icon: 'hash', accent: colors[Math.floor(Math.random() * colors.length)],
-        sortOrder: (await Conversation.countDocuments({ workspaceId: req.workspace._id, type: 'channel' })) + 1,
-        createdBy: req.user._id, adminIds: [req.user._id],
+      const channel = await workspaceMutation(dependencies, req.workspace, req.user._id, async (session) => {
+        if (await Conversation.exists({ workspaceId: req.workspace._id, type: 'channel', name }).session(session)) return null;
+        const [channel] = await Conversation.create([{
+          workspaceId: req.workspace._id, type: 'channel', name, description: String(req.body.description || 'A new space for the team').trim().slice(0, 120),
+          icon: 'hash', accent: colors[Math.floor(Math.random() * colors.length)],
+          sortOrder: (await Conversation.countDocuments({ workspaceId: req.workspace._id, type: 'channel' }).session(session)) + 1,
+          createdBy: req.user._id, adminIds: [req.user._id],
+        }], { session });
+        return channel;
       });
+      if (!channel) return res.status(409).json({ message: 'A channel with that name already exists.' });
       return res.status(201).json({ channel });
     } catch (error) {
+      if (error instanceof WorkspaceAccessError) return res.status(error.status).json({ message: error.message, code: error.code });
       return res.status(400).json({ message: error.message || 'We could not create that channel.' });
     }
   });
@@ -43,23 +49,22 @@ export function registerRoutes(router, dependencies) {
       const memberIds = [...new Set([String(req.user._id), ...requestedIds.map((id) => String(id).toLowerCase())])];
       if (type === 'dm' && memberIds.length !== 2) return res.status(400).json({ message: 'A direct message needs exactly one other person.' });
       if (type === 'group' && memberIds.length < 2) return res.status(400).json({ message: 'Add at least one person to the group.' });
-      const eligibleWorkspace = { _id: req.workspace._id, 'members.userId': { $all: memberIds } };
-      if (type === 'dm') {
-        const target = memberIds.find((id) => id !== String(req.user._id));
-        const result = await membershipTransaction(mongoose, async (session) => {
-          if (!await lockWorkspace(Workspace, eligibleWorkspace, session)) return null;
-          return findOrCreateDirectConversation(Conversation, req.workspace._id, req.user._id, target, session);
-        });
-        if (!result) return res.status(400).json({ message: 'Choose people who belong to your workspace.' });
-        const { dm, created } = result;
-        if (created) await audience.conversation(dm, 'conversation:new', dm, { actorId: req.user._id, personal: true, subscribe: true });
-        return res.status(created ? 201 : 200).json({ conversation: dm });
-      }
-      if (!await Workspace.exists(eligibleWorkspace)) return res.status(400).json({ message: 'Choose people who belong to your workspace.' });
-      const conversation = await Conversation.create({ workspaceId: req.workspace._id, type, name, memberIds, adminIds: type === 'group' ? [req.user._id] : [], createdBy: req.user._id });
-      await audience.conversation(conversation, 'conversation:new', conversation, { actorId: req.user._id, personal: true, subscribe: true });
-      return res.status(201).json({ conversation });
+      const result = await workspaceMutation(dependencies, req.workspace, req.user._id, async (session, workspace) => {
+        if (!memberIds.every((id) => rosterEntry(workspace, id))) return null;
+        if (type === 'dm') {
+          const target = memberIds.find((id) => id !== String(req.user._id));
+          const { dm, created } = await findOrCreateDirectConversation(Conversation, req.workspace._id, req.user._id, target, session);
+          return { conversation: dm, created };
+        }
+        const [conversation] = await Conversation.create([{ workspaceId: req.workspace._id, type, name, memberIds, adminIds: [req.user._id], createdBy: req.user._id }], { session });
+        return { conversation, created: true };
+      });
+      if (!result) return res.status(400).json({ message: 'Choose people who belong to your workspace.' });
+      const { conversation, created } = result;
+      if (created) await audience.conversation(conversation, 'conversation:new', conversation, { actorId: req.user._id, personal: true, subscribe: true });
+      return res.status(created ? 201 : 200).json({ conversation });
     } catch (error) {
+      if (error instanceof WorkspaceAccessError) return res.status(error.status).json({ message: error.message, code: error.code });
       if (error.code === 'WORKSPACE_TRANSACTIONS_REQUIRED') return res.status(503).json({ message: error.message, code: error.code });
       return res.status(400).json({ message: error.message || 'We could not create that conversation.' });
     }

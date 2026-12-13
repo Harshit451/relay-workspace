@@ -288,8 +288,8 @@ test('private signup, existing-user invite, pending signup/login, and code join 
 });
 
 test('account notifications and owner-scoped staging work with a stale selector', async () => {
-  await app.Notification.create({ userId: actor._id, title: 'Actor synthetic notice' });
-  await app.Notification.create({ userId: participant._id, title: 'Other synthetic notice' });
+  await app.Notification.create({ userId: actor._id, sourceType: 'account', title: 'Actor synthetic notice' });
+  await app.Notification.create({ userId: participant._id, sourceType: 'account', title: 'Other synthetic notice' });
   const notices = await workspaceRequest('/api/notifications', '');
   assert.equal(notices.status, 200);
   assert.deepEqual(notices.body.notifications.map((notice) => notice.title), ['Actor synthetic notice']);

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { generateWorkspaceCode } from '../models/Workspace.js';
 import { seedStarterChannels, starterChannelNames } from './seed.js';
+import { WorkspaceAccessError } from '../middleware/workspaceAuthorization.js';
 
 export const rosterMember = (userId, role) => ({
   members: { $elemMatch: role ? { userId, role } : { userId } },
@@ -14,6 +15,7 @@ export async function membershipTransaction(mongoose, operation) {
         readPreference: 'primary',
         readConcern: { level: 'snapshot' },
         writeConcern: { w: 'majority' },
+        timeoutMS: 8000,
       });
     } catch (error) {
       // A concurrent allocation may win the unique index after our snapshot.
@@ -28,7 +30,21 @@ export async function membershipTransaction(mongoose, operation) {
 }
 
 export const lockWorkspace = (Workspace, filter, session) =>
-  Workspace.findOneAndUpdate(filter, { $inc: { membershipVersion: 1 } }, { session, timestamps: false });
+  Workspace.findOneAndUpdate(filter, { $inc: { membershipVersion: 1 } }, { session, timestamps: false, projection: '+rejoinBlockedUserIds' });
+
+export const rosterEntry = (workspace, userId) => workspace?.members.find((member) => String(member.userId) === String(userId));
+export const rejoinBlocked = (workspace, userId) => (workspace.rejoinBlockedUserIds || []).some((value) => String(value) === String(userId));
+export const workspaceMutation = ({ mongoose, Workspace }, workspace, userId, operation, role) =>
+  membershipTransaction(mongoose, async (session) => {
+    const authorization = rosterMember(userId, role);
+    if (workspace.accessId !== undefined) authorization.members.$elemMatch.accessId = workspace.accessId;
+    const current = await lockWorkspace(Workspace, { _id: workspace._id, ...authorization }, session);
+    if (!current || (role === 'member' && current.members.some((row) =>
+      row.role === 'owner' && String(row.userId) === String(userId)))) {
+      throw new WorkspaceAccessError('WORKSPACE_FORBIDDEN', 403, 'That workspace is not available to you.');
+    }
+    return operation(session, current);
+  });
 
 export const codeCollation = { locale: 'en', strength: 2 };
 export const retiredCodeHash = (code) => createHash('sha256').update(code.toUpperCase()).digest('hex');
@@ -43,10 +59,15 @@ export async function unusedInviteCode(Workspace, session) {
 }
 
 // Call only after acquiring the workspace write lock with the operation's authorization predicate.
-export async function grantWorkspaceMembership({ Workspace, User, Conversation }, workspace, userId, session) {
+export async function grantWorkspaceMembership({ Workspace, User, Conversation }, workspace, userId, session, accessId) {
+  if (rejoinBlocked(workspace, userId) && !accessId) {
+    throw new WorkspaceAccessError('WORKSPACE_REJOIN_REQUIRED', 403, 'A workspace owner must authorize rejoining.');
+  }
   const existing = workspace.members.some((member) => String(member.userId) === String(userId));
   if (!existing) {
-    await Workspace.updateOne({ _id: workspace._id }, { $push: { members: { userId, role: 'member' } } }, { session });
+    const update = { $push: { members: { userId, role: 'member', ...(accessId ? { accessId } : {}) } } };
+    if (accessId) update.$pull = { rejoinBlockedUserIds: userId };
+    await Workspace.updateOne({ _id: workspace._id }, update, { session });
   }
   const mirror = await User.updateOne({ _id: userId }, { $addToSet: { workspaceIds: workspace._id } }, { session, timestamps: false });
   if (!mirror.matchedCount) throw new Error('Workspace recipient no longer exists.');
@@ -68,14 +89,14 @@ export async function findOrCreateDirectConversation(Conversation, workspaceId, 
   return { dm, created: true };
 }
 
-export async function pendingInvitation({ Invite, Workspace }, email, session) {
+export async function pendingInvitation({ Invite, Workspace }, email, session, userId) {
   const pending = await Invite.find({ email, acceptedAt: null, revokedAt: null, workspaceId: { $ne: null } })
     .sort({ createdAt: -1, _id: -1 }).session(session);
   for (const invitation of pending) {
     const workspace = await lockWorkspace(Workspace, {
       _id: invitation.workspaceId, ...rosterMember(invitation.invitedBy),
     }, session);
-    if (workspace) return { invitation, workspace };
+    if (workspace && (!userId || !rejoinBlocked(workspace, userId))) return { invitation, workspace };
   }
   return null;
 }

@@ -24,6 +24,7 @@ import { registerSocketHandlers } from '../../server/src/socket/index.js';
 import { seedStarterChannels } from '../../server/src/utils/seed.js';
 import { uploadFile } from '../../server/src/middleware/uploadMiddleware.js';
 import { handleError } from '../../server/src/middleware/errorHandler.js';
+import { WorkspaceAccessError } from '../../server/src/middleware/workspaceAuthorization.js';
 import { createProtectedAssetStore } from '../../server/src/utils/attachmentStorage.js';
 import { v2 as cloudinarySdk } from 'cloudinary';
 
@@ -196,6 +197,7 @@ export async function startRelayHarness({ transactions = true, protectedAssets =
     // Keep the original public-asset compatibility scenarios separate from protected delivery.
     const assetStore = protectedAssets ? createProtectedAssetStore(cloudinary, async (url, options) => {
       storage.downloads.push({ url, options });
+      if (storage.beforeDownload) await storage.beforeDownload(options.signal);
       if (storage.failure === 'provider') return new Response(null, { status: 502 });
       if (storage.failure === 'redirect') return Response.redirect('http://127.0.0.1:9/');
       if (storage.failure === 'oversize') return new Response('bytes', { headers: { 'content-length': '10485761' } });
@@ -220,7 +222,7 @@ export async function startRelayHarness({ transactions = true, protectedAssets =
     app.use(createApiRouter({ express, ...deps }));
     app.use((error, req, res, next) => {
       errors.push(error);
-      if (error.code === 'WORKSPACE_TRANSACTIONS_REQUIRED') return handleError(error, req, res, next);
+      if (error instanceof WorkspaceAccessError || error.code === 'WORKSPACE_TRANSACTIONS_REQUIRED') return handleError(error, req, res, next);
       res.status(500).json({ message: 'The server could not complete that request.' });
     });
     registerSocketHandlers(deps);

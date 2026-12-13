@@ -6,9 +6,12 @@ import { registerRoutes as registerSearch } from './searchRoutes.js';
 import { registerRoutes as registerMessageWrite } from './messageWriteRoutes.js';
 import { registerRoutes as registerMember } from './memberRoutes.js';
 import { registerRoutes as registerWorkspace } from './workspaceRoutes.js';
+import { registerRoutes as registerMembershipLifecycle } from './membershipLifecycleRoutes.js';
+import { createAttachmentStreams } from '../utils/attachmentStorage.js';
 
 export function createApiRouter({ express, ...dependencies }) {
   const router = express.Router();
+  dependencies.attachmentStreams = createAttachmentStreams();
   registerAuth(router, dependencies);
   registerUpload(router, dependencies);
   registerConversation(router, dependencies);
@@ -17,5 +20,6 @@ export function createApiRouter({ express, ...dependencies }) {
   registerMessageWrite(router, dependencies);
   registerMember(router, dependencies);
   registerWorkspace(router, dependencies);
+  registerMembershipLifecycle(router, dependencies);
   return router;
 }

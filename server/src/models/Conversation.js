@@ -10,6 +10,7 @@ const conversationSchema = new Schema({
   icon: { type: String, default: 'sparkles' },
   accent: { type: String, default: '#6c9aeb' },
   memberIds: [{ type: Schema.Types.ObjectId, ref: 'User' }],
+  formerMemberIds: { type: [Schema.Types.ObjectId], select: false, default: undefined },
   adminIds: [{ type: Schema.Types.ObjectId, ref: 'User' }],
   createdBy: { type: Schema.Types.ObjectId, ref: 'User' },
   sortOrder: { type: Number, default: 0 },

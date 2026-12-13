@@ -1,7 +1,7 @@
 import { attachmentDeliveryOptions, streamProtectedAttachment } from '../utils/attachmentStorage.js';
 
 export function registerRoutes(router, dependencies) {
-  const { mongoose, auth, requireWorkspace, safeAsync, canAccess, Upload, Message, cloudinary, assetStore, uploadFile } = dependencies;
+  const { mongoose, auth, requireWorkspace, resolveWorkspace, safeAsync, canAccess, Upload, Message, cloudinary, assetStore, attachmentStreams, uploadFile } = dependencies;
   const unavailable = (res) => res.status(404).json({ message: 'That attachment is not available.' });
   const noStore = (_req, res, next) => { res.set('Cache-Control', 'private, no-store'); next(); };
 
@@ -16,10 +16,15 @@ export function registerRoutes(router, dependencies) {
     if (![messageId, attachmentId].every(mongoose.isObjectIdOrHexString)) return unavailable(res);
     const message = await Message.findOne({ _id: messageId, deletedAt: null, 'attachments._id': attachmentId })
       .select('channelId attachments').lean();
-    if (!message || !await canAccess(message.channelId, req.user._id, req.workspace._id)) return unavailable(res);
+    if (!message) return unavailable(res);
     const attachment = message.attachments.find((file) => String(file._id) === attachmentId.toLowerCase());
     if (attachment?.deliveryType !== 'authenticated') return unavailable(res);
-    return streamProtectedAttachment(assetStore, attachment, req, res);
+    return attachmentStreams.run(req.workspace, req.user._id, async (revocation) => {
+      const current = await resolveWorkspace(req.user, String(req.workspace._id));
+      if (String(current.accessId || '') !== String(req.workspace.accessId || '') ||
+          !await canAccess(message.channelId, req.user._id, req.workspace._id) || revocation.aborted) return unavailable(res);
+      return streamProtectedAttachment(assetStore, attachment, req, res, revocation);
+    });
   }));
 
   router.post('/api/uploads', auth, (req, res) => {

@@ -21,7 +21,9 @@ npm start         # starts the API/socket server
 5. Add Cloudinary credentials to `.env` if you want file attachments.
 6. Run `npm run dev` from the root and open `http://localhost:5173`.
 
-You can also run `npm run dev --prefix server` or `npm run dev --prefix client` independently after installing dependencies at the repository root. The root manifest is required for Render's root-level `npm ci` and start/build scripts; the client and server manifests describe their respective apps. Root `.env` is used by the root scripts. For a teammate to join an existing workspace, invite their email and have them sign up or sign in with that same email.
+Run `npm run server` from the root to use the root `.env` with the API alone. Root launches also read `server/.env` as a fallback. The watch command `npm run dev --prefix server` runs from `server/` and reads `server/.env` or inherited environment variables. Run `npm run dev --prefix client` for Vite alone.
+
+For a teammate to join an existing workspace, invite their email and have them sign up or sign in with that same email.
 
 On the next server startup, accounts and conversations from before workspace isolation are assigned to a shared legacy workspace. Their messages are retained. New signups are separate unless they accept an invitation.
 
@@ -74,77 +76,24 @@ Set `CLIENT_ORIGIN` on the backend to the exact deployed frontend origin, then r
 
 ## Project structure
 
-```
-project
-├─ client
-│  ├─ index.html
-│  ├─ package.json
-│  ├─ postcss.config.mjs
-│  ├─ src
-│  │  ├─ App.jsx
-│  │  ├─ components
-│  │  │  ├─ AuthScreen.jsx
-│  │  │  ├─ ChatHeader.jsx
-│  │  │  ├─ MessageComposer.jsx
-│  │  │  ├─ MessageList.jsx
-│  │  │  ├─ Modal.jsx
-│  │  │  ├─ Modals
-│  │  │  │  ├─ ChannelModal.jsx
-│  │  │  │  ├─ GroupModal.jsx
-│  │  │  │  ├─ InviteModal.jsx
-│  │  │  │  ├─ MembersModal.jsx
-│  │  │  │  └─ WorkspaceModal.jsx
-│  │  │  └─ Sidebar.jsx
-│  │  ├─ context
-│  │  ├─ hooks
-│  │  ├─ lib
-│  │  │  └─ format.js
-│  │  ├─ main.jsx
-│  │  ├─ services
-│  │  │  ├─ api.js
-│  │  │  └─ socket.js
-│  │  └─ styles
-│  │     └─ styles.css
-│  └─ vite.config.js
-├─ package-lock.json
-├─ package.json
-├─ README.md
-└─ server
-   ├─ package.json
-   └─ src
-      ├─ config
-      │  ├─ cloudinary.js
-      │  ├─ db.js
-      │  └─ env.js
-      ├─ controllers
-      │  └─ messageController.js
-      ├─ index.js
-      ├─ middleware
-      │  ├─ authMiddleware.js
-      │  ├─ errorHandler.js
-      │  └─ uploadMiddleware.js
-      ├─ models
-      │  ├─ Conversation.js
-      │  ├─ index.js
-      │  ├─ Invite.js
-      │  ├─ Message.js
-      │  ├─ Notification.js
-      │  ├─ Upload.js
-      │  ├─ User.js
-      │  └─ Workspace.js
-      ├─ routes
-      │  ├─ apiRoutes.js
-      │  ├─ authRoutes.js
-      │  ├─ conversationRoutes.js
-      │  ├─ memberRoutes.js
-      │  ├─ messageRoutes.js
-      │  ├─ messageWriteRoutes.js
-      │  ├─ searchRoutes.js
-      │  ├─ uploadRoutes.js
-      │  └─ workspaceRoutes.js
-      ├─ socket
-      │  └─ index.js
-      └─ utils
-         └─ seed.js
+Install dependencies at the repository root. The single `package-lock.json` covers the root manifest, which includes both apps' dependencies and `concurrently` for local development. Vite may create caches in `client/node_modules/` even with a root-only install.
 
+| Path | Purpose |
+| --- | --- |
+| `client/index.html` | Loads `client/src/main.jsx`, which mounts `App.jsx`. |
+| `client/src/` | React components and modals, API and socket services, membership and workspace session helpers, formatting and styles. |
+| `client/vite.config.js` | Sets the client root, development proxies and build output in `client/dist/`. |
+| `server/src/index.js` | Starts the Express and Socket.IO server. |
+| `server/src/` | Configuration, controllers, middleware, Mongoose models, routes, socket handlers and utilities for startup, membership, notifications and attachments. |
+| `tests/` | Node test suites, the membership browser runner and shared helpers in `tests/helpers/`. |
+
+### Local checks
+
+Run `node --test` from the root for the automated suites. The harness starts a local `mongod`. Set `RELAY_TEST_MONGOD` if the executable is outside your PATH.
+
+For browser checks, use Chrome and a Node runtime with global `WebSocket` support. Set `RELAY_TEST_CHROME` to override the Chrome path. Build with `VITE_API_URL` empty or unset (including in `client/.env`) so the browser connects to the local test harness serving `client/dist/`.
+
+```sh
+npm run build
+node tests/membership.browser.mjs
 ```

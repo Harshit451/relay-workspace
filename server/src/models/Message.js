@@ -29,6 +29,8 @@ const messageSchema = new Schema({
   deletedAt: { type: Date, default: null },
 }, { timestamps: true });
 
+messageSchema.index({ 'attachments.publicId': 1 });
+messageSchema.index({ 'attachments.uploadId': 1 });
 messageSchema.index({ channelId: 1, createdAt: -1, _id: -1 });
 messageSchema.index({ channelId: 1, authorId: 1, clientMessageId: 1 }, { unique: true, partialFilterExpression: { clientMessageId: { $type: 'string' } } });
 

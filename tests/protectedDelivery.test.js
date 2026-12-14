@@ -89,7 +89,12 @@ test('protected pending image grants access only to its owner and supplies no Cl
   assert.equal(file.deliveryType, 'authenticated');
   assert.equal(file.url, undefined);
   assert.equal((await app.Upload.findById(file._id)).url, undefined);
-  assert.deepEqual(app.storage.uploads.at(-1), { folder: 'relay-chat', resource_type: 'auto', type: 'authenticated', overwrite: false });
+  const reservation = app.storage.uploads.at(-1);
+  assert.equal(reservation.resource_type, 'auto');
+  assert.equal(reservation.type, 'authenticated');
+  assert.equal(reservation.overwrite, false);
+  assert.match(reservation.public_id, /^relay-reserved\/relay-cleanup-/);
+  assert.equal(reservation.public_id, file.publicId);
   const count = app.storage.downloads.length;
   assert.equal((await getBytes(null, null, pending(file))).status, 401);
   assert.equal((await getBytes(peer, null, pending(file))).status, 404);
@@ -189,6 +194,7 @@ test('deleted protected attachments become unavailable and legacy metadata stays
   assert.equal((await getBytes(f.peer, f.primary, content(historical))).status, 404);
   assert.equal((await request(f.owner, f.primary, '/api/messages/' + id(message), 'DELETE')).status, 200);
   assert.equal((await getBytes(f.peer, f.primary, content(message))).status, 404);
+  await app.attachmentCleanup.tick();
   assert.deepEqual(app.storage.deletions.at(-1).options, { type: 'authenticated', resource_type: 'image' });
   const remaining = (await request(f.peer, f.primary, article(f.dm))).body.messages;
   assert.equal(remaining[0].attachments[0].url, legacy.url);
@@ -198,6 +204,7 @@ test('deleted protected attachments become unavailable and legacy metadata stays
   assert.equal((await request(f.peer, null, '/api/uploads/' + id(unused), 'DELETE')).status, 404);
   assert.equal((await request(f.owner, null, '/api/uploads/' + id(unused), 'DELETE')).status, 200);
   assert.equal((await getBytes(f.owner, null, pending(unused))).status, 404);
+  await app.attachmentCleanup.tick();
   assert.deepEqual(app.storage.deletions.at(-1).options, { type: 'authenticated', resource_type: 'raw' });
 });
 

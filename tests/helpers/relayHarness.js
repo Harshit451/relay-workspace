@@ -16,6 +16,7 @@ import { Server } from 'socket.io';
 import { io as clientSocket } from 'socket.io-client';
 import * as models from '../../server/src/models/index.js';
 import { createApiRouter } from '../../server/src/routes/apiRoutes.js';
+import { createUploadOperations } from '../../server/src/routes/uploadRoutes.js';
 import { createAccountAuthenticator, createAuthMiddleware } from '../../server/src/middleware/authMiddleware.js';
 import { createWorkspaceMiddleware, createWorkspaceResolver } from '../../server/src/middleware/workspaceAuthorization.js';
 import { createConversationAccess } from '../../server/src/middleware/conversationAccess.js';
@@ -25,10 +26,14 @@ import { seedStarterChannels } from '../../server/src/utils/seed.js';
 import { uploadFile } from '../../server/src/middleware/uploadMiddleware.js';
 import { handleError } from '../../server/src/middleware/errorHandler.js';
 import { WorkspaceAccessError } from '../../server/src/middleware/workspaceAuthorization.js';
-import { createProtectedAssetStore } from '../../server/src/utils/attachmentStorage.js';
+import { createCleanupProvider, createProtectedAssetStore } from '../../server/src/utils/attachmentStorage.js';
+import { createAttachmentCleanup } from '../../server/src/utils/attachmentCleanup.js';
 import { v2 as cloudinarySdk } from 'cloudinary';
 
 const loopback = '127.0.0.1';
+export const immutableAssetAbsent = { error: { message: 'Resource not found - Resource not found' } };
+export const emptyImmutableDeletion = { deleted: {}, deleted_counts: {}, partial: false };
+
 const listen = async (server) => {
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -40,7 +45,7 @@ const listen = async (server) => {
 };
 const close = (server) => new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
 
-async function startMongo({ transactions }) {
+async function startMongo({ transactions, failpoints }) {
   const parent = await realpath(tmpdir());
   const directory = await mkdtemp(path.join(parent, 'relay-test-'));
   const checked = await realpath(directory);
@@ -55,6 +60,7 @@ async function startMongo({ transactions }) {
   const replicaSet = 'relay_test_' + randomUUID().replaceAll('-', '');
   const args = ['--bind_ip', loopback, '--port', String(port), '--dbpath', checked];
   if (transactions) args.push('--replSet', replicaSet);
+  if (failpoints) args.push('--setParameter', 'enableTestCommands=1');
   const child = spawn(binary, args, {
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
@@ -119,16 +125,19 @@ async function startMongo({ transactions }) {
   }
 }
 
-export async function startRelayHarness({ transactions = true, protectedAssets = false } = {}) {
+export async function startRelayHarness({ transactions = true, protectedAssets = false, cleanupOptions, providerTimeout, uploadTimeout, failpoints = false } = {}) {
   assert.equal(mongoose.connection.readyState, 0);
-  const mongo = await startMongo({ transactions });
+  const mongo = await startMongo({ transactions, failpoints });
   const secret = 'isolated-relay-test-' + randomUUID();
   const errors = [];
   const clients = new Set();
   const dbName = 'relay_test_' + randomUUID().replaceAll('-', '');
   let server;
   let io;
+  let attachmentCleanup;
+  const uploadOperations = createUploadOperations();
   const stop = async () => {
+    await Promise.all([attachmentCleanup?.stop(), uploadOperations.stop()]);
     for (const socket of clients) socket.disconnect();
     if (io) await new Promise((resolve) => io.close(resolve));
     else if (server?.listening) await close(server);
@@ -136,7 +145,7 @@ export async function startRelayHarness({ transactions = true, protectedAssets =
     finally { await mongo.stop(); }
   };
   try {
-    await mongoose.connect(mongo.uri, { dbName, serverSelectionTimeoutMS: 1500 });
+    await mongoose.connect(mongo.uri, { dbName, serverSelectionTimeoutMS: 1500, monitorCommands: failpoints });
     assert.equal(mongoose.connection.host, loopback);
     assert.equal(mongoose.connection.name, dbName);
     await Promise.all(Object.values(models).map((model) => model.init()));
@@ -164,9 +173,10 @@ export async function startRelayHarness({ transactions = true, protectedAssets =
       ...message.toObject(), _id: String(message._id), authorId: String(message.authorId), channelId: String(message.channelId),
     });
     const blobs = new Map();
-    const storage = { downloads: [], uploads: [], deletions: [], failure: null };
+    const assets = new Map();
+    const storage = { downloads: [], uploads: [], deletions: [], admin: [], assets, failure: null };
     const cloudinary = {
-      config: () => ({ cloud_name: 'relay-test' }),
+      config: () => ({ cloud_name: 'relay-test', api_key: 'synthetic-key', api_secret: 'synthetic-key' }),
       utils: { private_download_url(publicId, format, options) {
         if (storage.failure === 'url') return 'http://127.0.0.1:9/';
         return cloudinarySdk.utils.private_download_url(publicId, format, {
@@ -177,25 +187,26 @@ export async function startRelayHarness({ transactions = true, protectedAssets =
         upload_stream(options, callback) {
           return { end: (buffer) => {
             storage.uploads.push(options);
-            const publicId = 'relay-chat/' + randomUUID();
-            const isImage = buffer[0] === 137;
-            blobs.set(publicId, buffer);
-            callback(null, {
+            const isImage = buffer[0] === 137 || !protectedAssets;
+            const publicId = isImage ? options.public_id : options.public_id + '.' + options.filename.split('.').at(-1);
+            const asset = {
               secure_url: 'https://example.invalid/must-not-be-disclosed',
+              asset_id: randomUUID(), tags: options.tags,
               public_id: publicId, resource_type: isImage ? 'image' : 'raw',
               type: storage.failure === 'public' ? 'upload' : 'authenticated', format: isImage ? 'png' : undefined,
-            });
+            };
+            const accept = () => {
+              blobs.set(asset.public_id, buffer);
+              assets.set(asset.asset_id, asset);
+            };
+            if (storage.beforeUpload) return storage.beforeUpload({ asset, accept, callback, options });
+            accept();
+            callback(null, asset);
           } };
-        },
-        async destroy(publicId, options) {
-          storage.deletions.push({ publicId, options });
-          blobs.delete(publicId);
-          return { result: 'ok' };
         },
       },
     };
-    // Keep the original public-asset compatibility scenarios separate from protected delivery.
-    const assetStore = protectedAssets ? createProtectedAssetStore(cloudinary, async (url, options) => {
+    const protectedStore = createProtectedAssetStore(cloudinary, async (url, options) => {
       storage.downloads.push({ url, options });
       if (storage.beforeDownload) await storage.beforeDownload(options.signal);
       if (storage.failure === 'provider') return new Response(null, { status: 502 });
@@ -203,9 +214,44 @@ export async function startRelayHarness({ transactions = true, protectedAssets =
       if (storage.failure === 'oversize') return new Response('bytes', { headers: { 'content-length': '10485761' } });
       const data = blobs.get(url.searchParams.get('public_id'));
       return data ? new Response(data) : new Response(null, { status: 404 });
-    }) : { upload: async () => ({
-      url: 'https://example.invalid/synthetic-file', publicId: randomUUID(), resourceType: 'image',
-    }) };
+    }, uploadTimeout);
+    // Keep the synthetic URL regression fixture while exercising the same reservation pipeline.
+    const assetStore = protectedAssets ? protectedStore : {
+      async upload(file, reservation, signal) {
+        return { ...await protectedStore.upload(file, reservation, signal), url: 'https://example.invalid/synthetic-file' };
+      },
+    };
+    const provider = createCleanupProvider(cloudinary, async (url, options) => {
+      assert.equal(url.origin, 'https://api.cloudinary.com');
+      const parts = url.pathname.split('/');
+      assert.equal(parts[2], 'relay-test');
+      assert.equal(parts[3], 'resources');
+      storage.admin.push({ path: url.pathname, method: options.method });
+      const respond = () => {
+        if (options.method === 'DELETE') {
+          const assetId = options.body.get('asset_ids[]');
+          const asset = assets.get(assetId);
+          if (!asset) return Response.json(emptyImmutableDeletion);
+          assets.delete(assetId);
+          blobs.delete(asset.public_id);
+          storage.deletions.push({ assetId, publicId: asset.public_id, options: { type: asset.type, resource_type: asset.resource_type } });
+          return Response.json({
+            deleted: { [assetId]: 'deleted' }, deleted_counts: { [assetId]: { original: 1, derived: 0 } }, partial: false,
+          });
+        }
+        if (parts[5] === 'tags') {
+          return Response.json({ resources: [...assets.values()].filter((asset) =>
+            asset.resource_type === parts[4] && asset.tags.includes(parts[6])) });
+        }
+        assert.equal(parts.length, 5);
+        const asset = assets.get(decodeURIComponent(parts[4]));
+        return asset ? Response.json(asset) : Response.json(immutableAssetAbsent, { status: 404 });
+      };
+      const injected = await storage.beforeAdmin?.({ url, options, respond });
+      return injected || respond();
+    }, providerTimeout);
+    const makeCleanup = (options = {}) => createAttachmentCleanup({ ...models, mongoose, provider }, { ...cleanupOptions, ...options });
+    attachmentCleanup = makeCleanup();
     const text = (value, name, limit) => {
       const result = String(value || '').trim();
       if (!result || result.length > limit) throw new Error(name + ' is invalid.');
@@ -213,7 +259,7 @@ export async function startRelayHarness({ transactions = true, protectedAssets =
     };
     const deps = {
       ...models, io, mongoose, bcrypt, jwt, secret, authenticateAccount, resolveWorkspace, auth, requireWorkspace, canAccess,
-      room, userRoom, workspaceRoom, audience, asUser, asMessage, cloudinary, assetStore, uploadFile, seedStarterChannels, text,
+      room, userRoom, workspaceRoom, audience, asUser, asMessage, assetStore, attachmentCleanup, uploadFile, uploadOperations, seedStarterChannels, text,
       email: (value) => String(value || '').trim().toLowerCase(),
       initials: (name) => name.slice(0, 2).toUpperCase(), colors: ['#123456'],
       safeAsync: (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next),
@@ -231,7 +277,7 @@ export async function startRelayHarness({ transactions = true, protectedAssets =
     const tokenFor = (user) => jwt.sign({ sub: String(user._id) }, secret);
 
     return {
-      ...models, app, io, errors, base, tokenFor, stop, mongoose, storage,
+      ...models, app, io, errors, base, tokenFor, stop, mongoose, storage, attachmentCleanup, makeCleanup, uploadOperations,
       async request(url, { token, workspaceId, method = 'GET', body } = {}) {
         const headers = {};
         if (token !== undefined) headers.Authorization = 'Bearer ' + token;

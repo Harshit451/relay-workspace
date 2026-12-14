@@ -15,4 +15,6 @@ const uploadSchema = new Schema({
   attachedAt: { type: Date, default: null },
 }, { timestamps: true });
 
+uploadSchema.index({ publicId: 1 });
+
 export const Upload = model('Upload', uploadSchema);

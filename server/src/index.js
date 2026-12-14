@@ -6,10 +6,11 @@ import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import { createServer } from 'node:http';
 import { Server } from 'socket.io';
-import { Conversation, Invite, MembershipDecision, Message, Notification, Upload, User, Workspace } from './models/index.js';
+import { AttachmentCleanupJob, Conversation, Invite, MembershipDecision, Message, Notification, Upload, User, Workspace } from './models/index.js';
 import { connectDatabase } from './config/db.js';
 import { configureCloudinary, cloudinary } from './config/cloudinary.js';
 import { createApiRouter } from './routes/apiRoutes.js';
+import { createUploadOperations } from './routes/uploadRoutes.js';
 import { registerSocketHandlers } from './socket/index.js';
 import { createSocketAudience } from './socket/audience.js';
 import { initializeStartup } from './utils/startup.js';
@@ -19,7 +20,8 @@ import { handleError } from './middleware/errorHandler.js';
 import { createConversationAccess } from './middleware/conversationAccess.js';
 import { createMessageController } from './controllers/messageController.js';
 import { uploadFile } from './middleware/uploadMiddleware.js';
-import { createProtectedAssetStore } from './utils/attachmentStorage.js';
+import { createCleanupProvider, createProtectedAssetStore } from './utils/attachmentStorage.js';
+import { createAttachmentCleanup } from './utils/attachmentCleanup.js';
 
 const app = express();
 const server = createServer(app);
@@ -48,6 +50,8 @@ app.use(express.json({ limit: '1mb' }));
 const io = new Server(server, { cors: corsOptions });
 configureCloudinary();
 const assetStore = createProtectedAssetStore(cloudinary);
+const attachmentCleanup = createAttachmentCleanup({ mongoose, AttachmentCleanupJob, Upload, Message, provider: createCleanupProvider(cloudinary) });
+const uploadOperations = createUploadOperations();
 const colors = ['#79b8a2', '#e8a15b', '#7f9cf5', '#d77bb2', '#6a9fe8', '#c1a46f'];
 const room = (id) => 'conversation:' + String(id);
 const userRoom = (id) => 'user:' + String(id);
@@ -79,27 +83,48 @@ const auth = createAuthMiddleware(authenticateAccount);
 const resolveWorkspace = createWorkspaceResolver(Workspace);
 const requireWorkspace = createWorkspaceMiddleware(resolveWorkspace);
 
-app.use(createApiRouter({ express, mongoose, bcrypt, jwt, secret, User, Workspace, Conversation, Message, Notification, Invite, Upload, MembershipDecision, asUser, asMessage, text, email, initials, colors, auth, resolveWorkspace, requireWorkspace, safeAsync, canAccess, createMessage, audience, cloudinary, assetStore, uploadFile }));
+app.use(createApiRouter({ express, mongoose, bcrypt, jwt, secret, User, Workspace, Conversation, Message, Notification, Invite, Upload, MembershipDecision, asUser, asMessage, text, email, initials, colors, auth, resolveWorkspace, requireWorkspace, safeAsync, canAccess, createMessage, audience, assetStore, attachmentCleanup, uploadFile, uploadOperations }));
 
 app.use(handleError);
 
 registerSocketHandlers({ io, authenticateAccount, resolveWorkspace, User, Workspace, asUser, userRoom, room, workspaceRoom, audience, canAccess, createMessage, asMessage, mongoose, Message });
 
+let shuttingDown = false;
 const start = async () => {
   await connectDatabase({ uri, dbName });
   await Promise.all([User.init(), Workspace.init(), Conversation.init(), Invite.init(), MembershipDecision.init()]);
+  await Promise.all([AttachmentCleanupJob.init(), Upload.init(), Message.init()]);
   await initializeStartup({ User });
-  server.listen(port, '0.0.0.0', () => console.log('API and Socket.IO listening on port ' + port));
+  if (!shuttingDown) {
+    server.listen(port, '0.0.0.0', () => {
+      if (shuttingDown) return;
+      attachmentCleanup.start();
+      console.log('API and Socket.IO listening on port ' + port);
+    });
+  }
 };
 start().catch((error) => {
+  if (shuttingDown) return;
   console.error('server startup failed', error);
   process.exit(1);
 });
 const shutdown = async () => {
-  io.close();
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const drainUploads = uploadOperations.stop();
+  const closeHttp = io.close();
+  const drainDeadline = setTimeout(() => server.closeAllConnections(), 10_000);
+  drainDeadline.unref();
+  const drained = await Promise.allSettled([attachmentCleanup.stop(), drainUploads, closeHttp]);
+  clearTimeout(drainDeadline);
   await mongoose.disconnect();
+  if (drained.some(({ status }) => status === 'rejected')) throw new Error('Server drain failed');
   process.exit(0);
 };
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+const handleShutdown = () => shutdown().catch(() => {
+  console.error('Server shutdown failed');
+  process.exit(1);
+});
+process.on('SIGINT', handleShutdown);
+process.on('SIGTERM', handleShutdown);
 

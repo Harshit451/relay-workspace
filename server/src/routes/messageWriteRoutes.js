@@ -1,9 +1,8 @@
-import { attachmentDeliveryOptions } from '../utils/attachmentStorage.js';
 import { WorkspaceAccessError } from '../middleware/workspaceAuthorization.js';
 import { workspaceMutation } from '../utils/workspaceMembership.js';
 
 export function registerRoutes(router, deps) {
-  const { Message, auth, requireWorkspace, canAccess, createMessage, asMessage, audience, cloudinary, text } = deps;
+  const { Message, auth, requireWorkspace, canAccess, createMessage, asMessage, audience, attachmentCleanup, text } = deps;
   const error = (res, cause, fallback) => {
     if (cause instanceof WorkspaceAccessError) return res.status(cause.status).json({ message: cause.message, code: cause.code });
     if (cause.code === 'WORKSPACE_TRANSACTIONS_REQUIRED') return res.status(503).json({ message: cause.message, code: cause.code });
@@ -29,13 +28,10 @@ export function registerRoutes(router, deps) {
         const conversation = await canAccess(message.channelId, req.user._id, req.workspace._id, session);
         if (!conversation) throw new WorkspaceAccessError('CONVERSATION_UNAVAILABLE', deleteFiles ? 403 : 404, 'That conversation is not available.');
         change(req, message, conversation);
+        if (deleteFiles) await attachmentCleanup.enqueueMessage(message, session);
         await message.save({ session });
         return { conversation, message };
       });
-      if (deleteFiles) {
-        await Promise.all(message.attachments.filter(({ publicId }) => publicId)
-          .map((file) => cloudinary.uploader.destroy(file.publicId, attachmentDeliveryOptions(file)).catch(() => null)));
-      }
       const value = asMessage(message);
       await audience.conversation(conversation, 'message:updated', value, { actorId: req.user._id });
       return res.json({ message: value });

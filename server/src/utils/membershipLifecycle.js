@@ -1,5 +1,6 @@
 import { WorkspaceAccessError } from '../middleware/workspaceAuthorization.js';
 import { grantWorkspaceMembership, rejoinBlocked, rosterEntry } from './workspaceMembership.js';
+import { transactionWriteOptions } from './databaseDeadline.js';
 
 export const lifecycleError = (status, code, message) => new WorkspaceAccessError(code, status, message);
 
@@ -94,5 +95,5 @@ export async function lifecycleNotices(Notification, record, workspace, session)
     userId, title: titles[record.status], body: 'See your membership history for the decision.',
     sourceType: ownerNotice ? 'workspace-owner' : 'account',
     ...(ownerNotice ? { workspaceId: workspace._id } : {}),
-  })), { session });
+  })), transactionWriteOptions(session));
 }

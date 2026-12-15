@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { createCleanupProvider } from '../server/src/utils/attachmentStorage.js';
+import { membershipTransaction, stopMembershipTransactions, transactionOutcomeUnknown } from '../server/src/utils/workspaceMembership.js';
 import { startRelayHarness } from './helpers/relayHarness.js';
 
 async function start(t, options) {
@@ -43,6 +44,84 @@ test('a real stalled MongoDB insert observes the reservation deadline and majori
   assert.deepEqual(writes, ['majority']);
   assert.equal(app.storage.uploads.length, 0);
   assert.equal(await app.Upload.countDocuments(), 0);
+});
+
+test('a stalled transaction read is cancelled and an earlier write is rolled back', { timeout: 20_000 }, async (t) => {
+  const { app } = await start(t, { failpoints: true });
+  const owner = await app.User.findOne({ email: 'upload-shutdown@example.test' });
+  const admin = app.mongoose.connection.db.admin();
+  let passedRead = false;
+  let started;
+  await assert.rejects(membershipTransaction(app.mongoose, async (session) => {
+    await app.User.updateOne({ _id: owner._id }, { $set: { name: 'Must roll back' } }, { session });
+    await admin.command({
+      configureFailPoint: 'failCommand', mode: { times: 1 },
+      data: { failCommands: ['find'], blockConnection: true, blockTimeMS: 3500 },
+    });
+    started = performance.now();
+    await app.User.findById(owner._id).session(session);
+    passedRead = true;
+  }, 1000), { name: 'MongoOperationTimeoutError' });
+  assert.equal(passedRead, false);
+  assert.ok(performance.now() - started < 2500, 'the read must finish before the blocked command');
+  assert.equal((await app.User.findById(owner._id)).name, 'Owner');
+});
+
+test('an ambiguous commit retries only the commit and preserves the committed change', { timeout: 20_000 }, async (t) => {
+  const { app } = await start(t);
+  const owner = await app.User.findOne({ email: 'upload-shutdown@example.test' });
+  const startSession = app.mongoose.connection.startSession.bind(app.mongoose.connection);
+  let commits = 0;
+  let bodyRuns = 0;
+  t.mock.method(app.mongoose.connection, 'startSession', async (...args) => {
+    const session = await startSession(...args);
+    const commit = session.commitTransaction.bind(session);
+    session.commitTransaction = async () => {
+      await commit();
+      if (++commits === 1) throw Object.assign(new Error('Synthetic lost acknowledgement'), {
+        hasErrorLabel: (label) => label === 'UnknownTransactionCommitResult',
+      });
+    };
+    return session;
+  });
+  await membershipTransaction(app.mongoose, async (session) => {
+    bodyRuns++;
+    await app.User.updateOne({ _id: owner._id }, { $set: { name: 'Committed once' } }, { session });
+  });
+  assert.equal(commits, 2);
+  assert.equal(bodyRuns, 1);
+  assert.equal((await app.User.findById(owner._id)).name, 'Committed once');
+});
+
+test('a late retryable commit reply does not start another wire attempt or replay the body', { timeout: 20_000 }, async (t) => {
+  const { app } = await start(t, { failpoints: true });
+  const owner = await app.User.findOne({ email: 'upload-shutdown@example.test' });
+  const client = app.mongoose.connection.getClient();
+  assert.equal(client.options.maxAdaptiveRetries, 0);
+  const commits = [];
+  const observe = ({ commandName, command }) => {
+    if (commandName === 'commitTransaction') commits.push(command);
+  };
+  client.on('commandStarted', observe);
+  t.after(() => client.off('commandStarted', observe));
+  await app.mongoose.connection.db.admin().command({
+    configureFailPoint: 'failCommand', mode: { times: 1 },
+    data: {
+      failCommands: ['commitTransaction'], blockConnection: true, blockTimeMS: 1800,
+      errorCode: 262, errorLabels: ['RetryableWriteError'],
+    },
+  });
+  const startTime = performance.now();
+  let bodyRuns = 0;
+  await assert.rejects(membershipTransaction(app.mongoose, async (session) => {
+    bodyRuns++;
+    await app.User.updateOne({ _id: owner._id }, { $set: { name: 'Must reconcile' } }, { session });
+  }, 800), { code: transactionOutcomeUnknown });
+  assert.ok(performance.now() - startTime > 800);
+  assert.equal(bodyRuns, 1);
+  assert.equal(commits.length, 1);
+  assert.equal(commits[0].writeConcern.w, 'majority');
+  assert.equal((await app.User.findById(owner._id)).name, 'Owner');
 });
 
 test('shutdown waits for reservation creation and preserves a committed reservation without starting upload', { timeout: 20_000 }, async (t) => {
@@ -146,4 +225,61 @@ test('the Admin deadline cancels an incomplete response body on a real loopback 
   await entered.promise;
   assert.deepEqual(await result, { outcome: 'ambiguous-timeout' });
   await closed.promise;
+});
+
+test('signup reports an unresolved commit and the account can be reconciled through sign-in', { timeout: 20_000 }, async (t) => {
+  const { app } = await start(t);
+  const startSession = app.mongoose.connection.startSession.bind(app.mongoose.connection);
+  const mock = t.mock.method(app.mongoose.connection, 'startSession', async (...args) => {
+    const session = await startSession(...args);
+    const commit = session.commitTransaction.bind(session);
+    session.commitTransaction = async () => {
+      await commit();
+      throw Object.assign(new Error('Synthetic lost commit response'), { code: 50 });
+    };
+    return session;
+  });
+  const credentials = { email: 'uncertain-signup@example.test', password: 'isolated-password' };
+  const signup = await app.request('/api/auth/signup', {
+    method: 'POST', body: { name: 'Uncertain signup', ...credentials },
+  });
+  assert.equal(signup.status, 503);
+  assert.equal(signup.body.code, transactionOutcomeUnknown);
+  mock.mock.restore();
+  assert.equal((await app.request('/api/auth/login', { method: 'POST', body: credentials })).status, 200);
+  assert.equal(await app.User.countDocuments({ email: credentials.email }), 1);
+});
+
+test('shutdown drains an already-sent commit after the transaction budget expires', { timeout: 20_000 }, async (t) => {
+  const { app } = await start(t);
+  const owner = await app.User.findOne({ email: 'upload-shutdown@example.test' });
+  const startSession = app.mongoose.connection.startSession.bind(app.mongoose.connection);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.mock.method(app.mongoose.connection, 'startSession', async (...args) => {
+    const session = await startSession(...args);
+    const commit = session.commitTransaction.bind(session);
+    session.commitTransaction = async () => {
+      await commit();
+      entered.resolve();
+      await release.promise;
+    };
+    return session;
+  });
+  const inFlight = membershipTransaction(app.mongoose, (session) =>
+    app.User.updateOne({ _id: owner._id }, { $set: { name: 'Commit during shutdown' } }, { session }), 500);
+  void inFlight.catch(entered.reject);
+  await entered.promise;
+  let drained = false;
+  const stopping = stopMembershipTransactions().then(() => { drained = true; });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    assert.equal(drained, false);
+    await assert.rejects(membershipTransaction(app.mongoose, () => assert.fail('New transaction admitted')), /shutting down/);
+  } finally {
+    release.resolve();
+  }
+  await inFlight;
+  await stopping;
+  assert.equal((await app.User.findById(owner._id)).name, 'Commit during shutdown');
 });

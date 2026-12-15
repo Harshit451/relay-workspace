@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { membershipTransaction } from './workspaceMembership.js';
+import { databaseDeadlineMs } from './databaseDeadline.js';
+import { membershipTransaction, transactionOutcomeUnknown } from './workspaceMembership.js';
 import { newAttachmentReservation, resourceTypes, sameAttachmentIdentity, validProviderAssetId } from './attachmentStorage.js';
 
-const writeOptions = { writeConcern: { w: 'majority' }, timeoutMS: 8000 };
+const databaseOptions = (ms = databaseDeadlineMs) => ({ signal: AbortSignal.timeout(ms) });
+const writeOptions = (ms = databaseDeadlineMs) => ({
+  ...databaseOptions(ms), writeConcern: { w: 'majority', wtimeoutMS: ms },
+});
 const deliveryTypes = ['authenticated', 'upload'];
 const knownOutcomes = new Set([
   'account-cooldown', 'account-unavailable', 'active-reference', 'ambiguous-timeout', 'asset-absence-unverified', 'asset-absent',
@@ -13,7 +17,7 @@ const knownOutcomes = new Set([
 
 export function createAttachmentCleanup({ mongoose, AttachmentCleanupJob: Job, Upload, Message, provider }, {
   now = Date.now, random = Math.random, baseDelay = 60_000, maxDelay = 6 * 60 * 60_000, maxAttempts = 8,
-  maxInterruptions = maxAttempts, reservationWriteTimeoutMs = writeOptions.timeoutMS,
+  maxInterruptions = maxAttempts, reservationWriteTimeoutMs = databaseDeadlineMs,
   reservationMs = 120_000, leaseMs = 120_000, intervalMs = 30_000, cycleLimit = 1, report = console.warn,
 } = {}) {
   let timer;
@@ -29,12 +33,13 @@ export function createAttachmentCleanup({ mongoose, AttachmentCleanupJob: Job, U
     const reservation = newAttachmentReservation(file.mimetype);
     const uploadId = new mongoose.Types.ObjectId();
     const reservationToken = randomUUID();
-    // insertMany validates and passes these options through to the driver. Document save drops timeoutMS.
+    // An interrupted acknowledgement leaves the reservation discoverable by the worker.
+    // Without a confirmed reservation, this request never starts the provider upload.
     await Job.insertMany([{
       _id: String(uploadId), uploadId, providerAccount: provider.account, state: 'reserved',
       reservationToken, reservationTag: reservation.reservationTag, candidates: reservation.candidates,
       nextAttemptAt: new Date(now() + reservationMs),
-    }], { ...writeOptions, timeoutMS: reservationWriteTimeoutMs });
+    }], writeOptions(reservationWriteTimeoutMs));
     return { ...reservation, uploadId, reservationToken };
   }
 
@@ -57,6 +62,17 @@ export function createAttachmentCleanup({ mongoose, AttachmentCleanupJob: Job, U
         ...metadata, publicId, resourceType, deliveryType, ...fields, _id: reservation.uploadId,
       }], { session });
       return upload;
+    }).catch(async (error) => {
+      if (error.code !== transactionOutcomeUnknown) throw error;
+      // Finalization writes the upload and its active job atomically. A majority
+      // read of this reservation's exact upload can confirm a lost commit reply.
+      const upload = await Upload.findOne({
+        _id: reservation.uploadId, ownerId: fields.ownerId, publicId: asset.publicId,
+        resourceType: asset.resourceType, deliveryType: asset.deliveryType, attachedAt: null,
+      }).read('primary').readConcern('majority').setOptions(databaseOptions()).catch(() => null);
+      if (upload) return upload;
+      error.uploadId = String(reservation.uploadId);
+      throw error;
     });
   }
 
@@ -120,7 +136,7 @@ export function createAttachmentCleanup({ mongoose, AttachmentCleanupJob: Job, U
         leaseExpiresAt: { $cond: [exhausted, '$$REMOVE', expiry] },
         nextAttemptAt: { $cond: [exhausted, '$$REMOVE', expiry] },
       } },
-    ], { ...writeOptions, updatePipeline: true, returnDocument: 'after', sort: { nextAttemptAt: 1, _id: 1 } }).lean();
+    ], { ...writeOptions(), updatePipeline: true, returnDocument: 'after', sort: { nextAttemptAt: 1, _id: 1 } }).lean();
   }
 
   const lease = (job) => ({
@@ -136,7 +152,7 @@ export function createAttachmentCleanup({ mongoose, AttachmentCleanupJob: Job, U
     if (!provider.account) return 0;
     if (localCooldownUntil > now()) return localCooldownUntil;
     const row = await Job.findById(cooldownId).select('nextAttemptAt')
-      .read('primary').readConcern('majority').setOptions({ timeoutMS: writeOptions.timeoutMS }).lean();
+      .read('primary').readConcern('majority').setOptions(databaseOptions()).lean();
     return row?.nextAttemptAt?.getTime() || 0;
   }
 
@@ -151,7 +167,7 @@ export function createAttachmentCleanup({ mongoose, AttachmentCleanupJob: Job, U
     await Job.updateOne({ _id: cooldownId }, {
       $setOnInsert: { state: 'cooldown', providerAccount: provider.account },
       $max: { nextAttemptAt: new Date(localCooldownUntil) },
-    }, { ...writeOptions, upsert: true });
+    }, { ...writeOptions(), upsert: true });
     return { ...result, retryAt: resume };
   }
 
@@ -180,7 +196,7 @@ export function createAttachmentCleanup({ mongoose, AttachmentCleanupJob: Job, U
   async function discover(job) {
     const results = [];
     for (const resourceType of resourceTypes) {
-      if (stopped || !await Job.exists(lease(job)).setOptions({ timeoutMS: 8000 })) return { outcome: 'lease-lost' };
+      if (stopped || !await Job.exists(lease(job)).setOptions(databaseOptions())) return { outcome: 'lease-lost' };
       const result = await providerRequest(job, (signal) => provider.byTag(resourceType, job.reservationTag, signal));
       if (result.outcome !== 'ok') return result;
       results.push(...result.assets);
@@ -193,7 +209,7 @@ export function createAttachmentCleanup({ mongoose, AttachmentCleanupJob: Job, U
     const { assetId, publicId, resourceType, deliveryType } = asset;
     let saved;
     try {
-      saved = await Job.updateOne(lease(job), { $set: { assetId, publicId, resourceType, deliveryType } }, writeOptions);
+      saved = await Job.updateOne(lease(job), { $set: { assetId, publicId, resourceType, deliveryType } }, writeOptions());
     } catch (error) {
       if (error.code === 11000) return { outcome: 'identity-mismatch' };
       throw error;
@@ -208,7 +224,7 @@ export function createAttachmentCleanup({ mongoose, AttachmentCleanupJob: Job, U
     if (!validProviderAssetId(job.assetId)) {
       if (!job.reservationToken) return { outcome: 'missing-immutable-identity' };
       // A reservation cannot produce a live upload after a worker has claimed it.
-      if (await Upload.exists({ _id: job.uploadId }).setOptions({ timeoutMS: 8000 })) {
+      if (await Upload.exists({ _id: job.uploadId }).setOptions(databaseOptions())) {
         return { outcome: 'invalid-identity' };
       }
       const recovered = await discover(job);
@@ -216,7 +232,7 @@ export function createAttachmentCleanup({ mongoose, AttachmentCleanupJob: Job, U
       job = recovered.asset;
     }
     if (!job.candidates.some((candidate) => sameAttachmentIdentity(candidate, job))) return { outcome: 'invalid-identity' };
-    if (stopped || !await Job.exists(lease(job)).setOptions({ timeoutMS: 8000 })) return { outcome: 'lease-lost' };
+    if (stopped || !await Job.exists(lease(job)).setOptions(databaseOptions())) return { outcome: 'lease-lost' };
     const found = await providerRequest(job, (signal) => provider.byId(job.assetId, signal));
     const absent = found.outcome === 'asset-absent';
     if (!absent) {
@@ -249,7 +265,7 @@ export function createAttachmentCleanup({ mongoose, AttachmentCleanupJob: Job, U
       const retryAt = result.retryAt || now() + (outcome === 'active-reference' ? maxDelay : backoff(attempts));
       update.$set.nextAttemptAt = new Date(retryAt);
     } else update.$unset.nextAttemptAt = 1;
-    const saved = await Job.updateOne(lease(job), update, writeOptions);
+    const saved = await Job.updateOne(lease(job), update, writeOptions());
     if (saved.modifiedCount && state === 'needsReview') report('Attachment cleanup requires review', job._id, outcome);
   }
 

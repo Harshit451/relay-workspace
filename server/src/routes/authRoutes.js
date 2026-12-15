@@ -1,6 +1,6 @@
 import { WorkspaceAccessError } from '../middleware/workspaceAuthorization.js';
 import { seedStarterChannels } from '../utils/seed.js';
-import { grantWorkspaceMembership, markInvitationAccepted, membershipTransaction, pendingInvitation, unusedInviteCode } from '../utils/workspaceMembership.js';
+import { grantWorkspaceMembership, markInvitationAccepted, membershipTransaction, pendingInvitation, transactionOutcomeUnknown, unusedInviteCode } from '../utils/workspaceMembership.js';
 
 export function registerRoutes(router, dependencies) {
   const { mongoose, bcrypt, jwt, secret, User, Workspace, Conversation, Invite, asUser, text, email, initials, colors, auth, resolveWorkspace, safeAsync, audience } = dependencies;
@@ -38,7 +38,9 @@ export function registerRoutes(router, dependencies) {
       });
       return res.status(201).json({ user: asUser(user), token: jwt.sign({ sub: String(user._id) }, secret, { expiresIn: '7d' }) });
     } catch (error) {
-      if (error.code === 'WORKSPACE_TRANSACTIONS_REQUIRED') return res.status(503).json({ message: error.message, code: error.code });
+      if (error.code === 'WORKSPACE_TRANSACTIONS_REQUIRED' || error.code === transactionOutcomeUnknown) {
+        return res.status(503).json({ message: error.message, code: error.code });
+      }
       if (error.code === 11000 && error.keyPattern?.email) return res.status(409).json({ message: 'An account already uses that email.' });
       return res.status(400).json({ message: 'We could not create that account.' });
     }
@@ -64,7 +66,9 @@ export function registerRoutes(router, dependencies) {
       }
       return res.json({ user: asUser(user), token: jwt.sign({ sub: String(user._id) }, secret, { expiresIn: '7d' }) });
     } catch (error) {
-      if (error.code === 'WORKSPACE_TRANSACTIONS_REQUIRED') return res.status(503).json({ message: error.message, code: error.code });
+      if (error.code === 'WORKSPACE_TRANSACTIONS_REQUIRED' || error.code === transactionOutcomeUnknown) {
+        return res.status(503).json({ message: error.message, code: error.code });
+      }
       return res.status(500).json({ message: 'We could not sign you in right now.' });
     }
   });

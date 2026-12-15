@@ -1,4 +1,5 @@
 import { streamProtectedAttachment } from '../utils/attachmentStorage.js';
+import { transactionOutcomeUnknown } from '../utils/workspaceMembership.js';
 
 export function createUploadOperations() {
   const shutdown = new AbortController();
@@ -71,7 +72,10 @@ export function registerRoutes(router, dependencies) {
           _id: String(upload._id), url: upload.url, publicId: upload.publicId, resourceType: upload.resourceType,
           deliveryType: upload.deliveryType, name: upload.name, mimeType: upload.mimeType, size: upload.size,
         } });
-      } catch {
+      } catch (error) {
+        if (error.code === transactionOutcomeUnknown) {
+          return res.status(error.status).json({ message: error.message, code: error.code, uploadId: error.uploadId });
+        }
         console.error('Attachment upload failed');
         return res.status(502).json({ message: 'Cloud storage could not accept the file.' });
       }
@@ -83,7 +87,8 @@ export function registerRoutes(router, dependencies) {
         return res.status(404).json({ message: 'That pending upload is not available.' });
       }
       return res.json({ ok: true });
-    } catch {
+    } catch (error) {
+      if (error.code === transactionOutcomeUnknown) return res.status(error.status).json({ message: error.message, code: error.code });
       return res.status(400).json({ message: 'That upload could not be removed.' });
     }
   });

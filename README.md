@@ -62,6 +62,8 @@ New attachments use authenticated provider delivery. Pending content is restrict
 
 The cleanup worker recovers interrupted work through reservation tags and durable leases. It verifies immutable provider identity and checks live Upload and Message references before deleting an asset. Uncertain historical provenance and exhausted retries can require operator review. Jobs and provider cooldowns survive application restarts.
 
+Transactions have eight seconds for work and for starting commit attempts or retries. An already-sent majority commit can settle after that budget. Server selection, connection establishment, pool checkout, and socket inactivity each have an eight-second limit. Driver-internal commit retries are disabled. Relay can retry the same commit up to twice while budget remains, and shutdown waits for tracked transactions to settle. If Relay returns `TRANSACTION_OUTCOME_UNKNOWN`, reload the affected workspace, membership history, or message before retrying. For an uncertain upload, check the owner-scoped upload and its durable reservation before sending the file again. A timeout alone does not establish rollback.
+
 ## Render deployment
 
 Use the repository root for both services and set `NODE_VERSION=24.24.0`.

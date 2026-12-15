@@ -2,31 +2,117 @@ import { createHash } from 'node:crypto';
 import { generateWorkspaceCode } from '../models/Workspace.js';
 import { seedStarterChannels, starterChannelNames } from './seed.js';
 import { WorkspaceAccessError } from '../middleware/workspaceAuthorization.js';
+import { databaseDeadlineMs, registerTransactionDeadline } from './databaseDeadline.js';
 
 export const rosterMember = (userId, role) => ({
   members: { $elemMatch: role ? { userId, role } : { userId } },
 });
 
-// The driver's retry loop retries the entire unit for transient write conflicts.
-export async function membershipTransaction(mongoose, operation) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      return await mongoose.connection.transaction(operation, {
-        readPreference: 'primary',
-        readConcern: { level: 'snapshot' },
-        writeConcern: { w: 'majority' },
-        timeoutMS: 8000,
-      });
-    } catch (error) {
-      // A concurrent allocation may win the unique index after our snapshot.
-      if (error.code === 11000 && error.keyPattern?.inviteCode) continue;
-      if (error.code === 20 || error.originalError?.code === 20) {
-        throw Object.assign(new Error('Workspace changes are temporarily unavailable.'), { code: 'WORKSPACE_TRANSACTIONS_REQUIRED' });
+const activeTransactions = new Set();
+let acceptingTransactions = true;
+
+export const transactionOutcomeUnknown = 'TRANSACTION_OUTCOME_UNKNOWN';
+
+function unknownCommit(error, mongo) {
+  return error.hasErrorLabel?.('UnknownTransactionCommitResult') ||
+    error.hasErrorLabel?.('RetryableWriteError') ||
+    error.code === 50 ||
+    error instanceof mongo.MongoNetworkError ||
+    error instanceof mongo.MongoOperationTimeoutError ||
+    error instanceof mongo.MongoWriteConcernError;
+}
+
+export async function stopMembershipTransactions() {
+  acceptingTransactions = false;
+  await Promise.allSettled(activeTransactions);
+}
+
+export async function membershipTransaction(mongoose, operation, deadlineMs = databaseDeadlineMs) {
+  if (!acceptingTransactions) throw new Error('Workspace transactions are shutting down');
+  const transaction = runMembershipTransaction(mongoose, operation, deadlineMs);
+  activeTransactions.add(transaction);
+  try {
+    return await transaction;
+  } finally {
+    activeTransactions.delete(transaction);
+  }
+}
+
+async function runMembershipTransaction(mongoose, operation, deadlineMs) {
+  const signal = AbortSignal.timeout(deadlineMs);
+  const deadline = performance.now() + deadlineMs;
+  const session = await mongoose.connection.startSession();
+  const unregister = registerTransactionDeadline(session, signal);
+  let invitationCollisions = 0;
+  let commitOutcomeUncertain = false;
+
+  function remainingTime() {
+    signal.throwIfAborted();
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) throw new DOMException('Workspace transaction deadline expired', 'TimeoutError');
+    return remaining;
+  }
+
+  async function commit() {
+    // The budget controls admission. Await a sent commit under the driver's
+    // transport limits so shutdown continues to track its real settlement.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await session.commitTransaction();
+      } catch (error) {
+        const unknown = unknownCommit(error, mongoose.mongo);
+        commitOutcomeUncertain ||= Boolean(unknown);
+        if (!unknown || error.code === 50 ||
+            attempt >= 2 || signal.aborted || performance.now() >= deadline) throw error;
       }
-      throw error;
     }
   }
-  throw new Error('Could not allocate an invitation code.');
+
+  try {
+    for (;;) {
+      const remaining = remainingTime();
+      commitOutcomeUncertain = false;
+      session.startTransaction({
+        readPreference: 'primary',
+        readConcern: { level: 'snapshot' },
+        writeConcern: { w: 'majority', wtimeoutMS: remaining },
+        maxCommitTimeMS: remaining,
+      });
+      let result;
+      try {
+        result = await operation(session);
+        remainingTime();
+      } catch (error) {
+        if (session.inTransaction()) await session.abortTransaction();
+        if (error.hasErrorLabel?.('TransientTransactionError')) continue;
+        if (error.code === 11000 && error.keyPattern?.inviteCode) {
+          if (++invitationCollisions < 3) continue;
+          throw new Error('Could not allocate an invitation code.');
+        }
+        throw error;
+      }
+
+      try {
+        await commit();
+        return result;
+      } catch (error) {
+        if (commitOutcomeUncertain) {
+          throw new WorkspaceAccessError(transactionOutcomeUnknown, 503,
+            'The change may have been saved. Check the current state before retrying.');
+        }
+        if (error.hasErrorLabel?.('TransientTransactionError')) continue;
+        throw error;
+      }
+    }
+  } catch (error) {
+    if (error.code === 20 || error.originalError?.code === 20) {
+      throw Object.assign(new Error('Workspace changes are temporarily unavailable.'), { code: 'WORKSPACE_TRANSACTIONS_REQUIRED' });
+    }
+    throw error;
+  } finally {
+    unregister();
+    await session.endSession();
+  }
 }
 
 export const lockWorkspace = (Workspace, filter, session) =>

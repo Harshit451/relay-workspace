@@ -451,10 +451,15 @@ test('an upload accepted before a database failure is recovered from its reserva
 });
 
 test('a lost database commit acknowledgement leaves a valid pending upload protected', async (t) => {
-  const transaction = app.mongoose.connection.transaction.bind(app.mongoose.connection);
-  t.mock.method(app.mongoose.connection, 'transaction', async (...args) => {
-    await transaction(...args);
-    throw new Error('Synthetic lost commit acknowledgement');
+  const startSession = app.mongoose.connection.startSession.bind(app.mongoose.connection);
+  t.mock.method(app.mongoose.connection, 'startSession', async (...args) => {
+    const session = await startSession(...args);
+    const commit = session.commitTransaction.bind(session);
+    session.commitTransaction = async () => {
+      await commit();
+      throw new Error('Synthetic lost commit acknowledgement');
+    };
+    return session;
   });
   assert.equal((await stage()).status, 502);
   const committed = await soleJob();
@@ -463,6 +468,26 @@ test('a lost database commit acknowledgement leaves a valid pending upload prote
   time += 10 * minute;
   await tick();
   assert.equal(app.storage.admin.length, 0);
+});
+
+test('an uncertain upload commit reconciles its exact durable upload without sending another file', async (t) => {
+  const connection = app.mongoose.connection;
+  const startSession = connection.startSession.bind(connection);
+  t.mock.method(connection, 'startSession', async (...args) => {
+    const session = await startSession(...args);
+    const commit = session.commitTransaction.bind(session);
+    session.commitTransaction = async () => {
+      await commit();
+      throw Object.assign(new Error('Synthetic lost commit response'), { code: 50 });
+    };
+    return session;
+  });
+  const uploaded = await upload();
+  const job = await jobFor(uploaded);
+  assert.equal(job.state, 'active');
+  assert.equal(await app.Upload.countDocuments({ _id: uploaded._id, ownerId: owner._id }), 1);
+  assert.equal(app.storage.assets.size, 1);
+  assert.equal(app.storage.deletions.length, 0);
 });
 
 test('lost upload response and an early provider 404 retain the reservation for delayed acceptance', async () => {

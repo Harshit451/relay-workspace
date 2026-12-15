@@ -28,6 +28,7 @@ import { handleError } from '../../server/src/middleware/errorHandler.js';
 import { WorkspaceAccessError } from '../../server/src/middleware/workspaceAuthorization.js';
 import { createCleanupProvider, createProtectedAssetStore } from '../../server/src/utils/attachmentStorage.js';
 import { createAttachmentCleanup } from '../../server/src/utils/attachmentCleanup.js';
+import { databaseTransportLimits } from '../../server/src/utils/databaseDeadline.js';
 import { v2 as cloudinarySdk } from 'cloudinary';
 
 const loopback = '127.0.0.1';
@@ -145,7 +146,7 @@ export async function startRelayHarness({ transactions = true, protectedAssets =
     finally { await mongo.stop(); }
   };
   try {
-    await mongoose.connect(mongo.uri, { dbName, serverSelectionTimeoutMS: 1500, monitorCommands: failpoints });
+    await mongoose.connect(mongo.uri, { ...databaseTransportLimits, dbName, serverSelectionTimeoutMS: 1500, monitorCommands: failpoints });
     assert.equal(mongoose.connection.host, loopback);
     assert.equal(mongoose.connection.name, dbName);
     await Promise.all(Object.values(models).map((model) => model.init()));

@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import '../utils/databaseDeadline.js';
 import { randomBytes } from 'node:crypto';
 
 const { Schema, model } = mongoose;

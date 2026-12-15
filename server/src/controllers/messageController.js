@@ -1,5 +1,6 @@
 import { WorkspaceAccessError } from '../middleware/workspaceAuthorization.js';
 import { workspaceMutation } from '../utils/workspaceMembership.js';
+import { transactionWriteOptions } from '../utils/databaseDeadline.js';
 
 export const createMessageController = (deps) => async (workspace, conversationId, user, body, replyToId = null, attachmentIds = [], clientMessageId = '') => {
   const { mongoose, Message, Upload, User, Notification, audience, canAccess } = deps;
@@ -57,7 +58,7 @@ export const createMessageController = (deps) => async (workspace, conversationI
         sourceType: mention ? 'mention' : 'message',
         title: (mention ? 'You were mentioned by ' : 'New message from ') + user.name, body: messageText.slice(0, 500),
       };
-    }), { session });
+    }), transactionWriteOptions(session));
     return { conversation, message, notifications };
   });
   if (result.notifications.length) await audience.notifications(result.conversation, result.message._id, result.notifications, user._id);
